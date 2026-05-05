@@ -1,0 +1,909 @@
+use std::{
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::{anyhow, Result};
+use prost::Message;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{tcp::OwnedWriteHalf, TcpListener, TcpStream},
+    sync::{mpsc, watch, Mutex},
+    time,
+};
+use tracing::{debug, info, warn};
+
+use crate::{
+    clipboard::{self, ClipboardContent},
+    config::{
+        local_capabilities_bits, AppConfig, EncryptionMode,
+        DEFAULT_MAX_CLIPBOARD_BYTES,
+    },
+    crypto::{self, EphemeralKeypair, SessionCrypto},
+    discovery::{self, DiscoveredPeer},
+    protocol::{
+        ClipboardData, ClipboardFetch, ClipboardOffer, ClipboardSummary, ConnectPeerRequest,
+        ConnectPeerResponse, ErrorMessage, Initiate, InitiateAck, ListPeersResponse, PeerInfo,
+        MSG_CLIPBOARD_DATA, MSG_CLIPBOARD_FETCH, MSG_CLIPBOARD_OFFER, MSG_CONNECT_PEER,
+        MSG_CONNECT_PEER_RESPONSE, MSG_ERROR, MSG_INITIATE, MSG_INITIATE_ACK, MSG_LIST_PEERS,
+        MSG_LIST_PEERS_RESPONSE, PROTOCOL_VERSION,
+    },
+    state::AppState,
+    sync::{self, ClipboardSnapshot, SuppressState, CONTENT_TYPE_IMAGE_RGBA},
+    transport,
+};
+
+#[derive(Clone)]
+struct Shared {
+    config: AppConfig,
+    setup_mode: bool,
+    state: Arc<Mutex<AppState>>,
+    snapshot: Arc<Mutex<Option<ClipboardSnapshot>>>,
+    suppress: Arc<Mutex<Option<SuppressState>>>,
+    pending_peers: Arc<Mutex<HashSet<String>>>,
+    peers: Arc<Mutex<HashMap<String, PeerSession>>>,
+}
+
+#[derive(Debug, Clone)]
+enum OutboundMessage {
+    Offer(ClipboardOffer),
+    Fetch(ClipboardFetch),
+    Data(ClipboardData),
+}
+
+#[derive(Clone)]
+struct PeerSession {
+    addr: String,
+    sender: mpsc::Sender<OutboundMessage>,
+    shutdown: watch::Sender<bool>,
+}
+
+pub async fn run() -> Result<()> {
+    let config = AppConfig::load_or_create()?;
+    run_with_config(config).await
+}
+
+pub async fn run_with_config(config: AppConfig) -> Result<()> {
+    run_inner(config, false).await
+}
+
+pub async fn run_setup_daemon(config: AppConfig) -> Result<()> {
+    run_inner(config, true).await
+}
+
+async fn run_inner(config: AppConfig, setup_mode: bool) -> Result<()> {
+    let state = AppState::load()?;
+    let listener = TcpListener::bind(&config.listen_addr).await?;
+    let local_addr = listener.local_addr()?;
+    info!("daemon is listening on {local_addr}");
+
+    if setup_mode {
+        info!("setup mode is on: new peers can be enrolled for now");
+    } else if matches!(&config.encryption, EncryptionMode::Enforce) {
+        info!("enforce mode is on: only trusted peers can get in");
+    }
+
+    let shared = Shared {
+        config,
+        setup_mode,
+        state: Arc::new(Mutex::new(state)),
+        snapshot: Arc::new(Mutex::new(initial_snapshot()?)),
+        suppress: Arc::new(Mutex::new(None)),
+        pending_peers: Arc::new(Mutex::new(HashSet::new())),
+        peers: Arc::new(Mutex::new(HashMap::new())),
+    };
+
+    if shared.config.mdns_enabled {
+        let service = mdns_sd::ServiceDaemon::new()?;
+        {
+            let state = shared.state.lock().await;
+            discovery::register(&service, &shared.config, &state)?;
+        }
+        let (peer_tx, mut peer_rx) = mpsc::channel(128);
+        discovery::spawn_browser(service, peer_tx)?;
+        let shared_clone = shared.clone();
+        tokio::spawn(async move {
+            while let Some(peer) = peer_rx.recv().await {
+                if let Err(err) = handle_discovered_peer(shared_clone.clone(), peer).await {
+                    warn!("couldn't handle discovered peer: {err:#}");
+                }
+            }
+        });
+    }
+
+    tokio::spawn(clipboard_watch_loop(shared.clone()));
+
+    loop {
+        let (stream, addr) = listener.accept().await?;
+        debug!("accepted incoming connection from {addr}");
+        tokio::spawn(handle_incoming(shared.clone(), stream, addr));
+    }
+}
+
+async fn clipboard_watch_loop(shared: Shared) {
+    let interval = Duration::from_millis(shared.config.clipboard_poll_interval_ms);
+    let mut ticker = time::interval(interval);
+    loop {
+        ticker.tick().await;
+        if let Err(err) = poll_clipboard(shared.clone()).await {
+            warn!("clipboard poll hit an error: {err:#}");
+        }
+    }
+}
+
+async fn poll_clipboard(shared: Shared) -> Result<()> {
+    let content = match clipboard::read()? {
+        Some(content) => content,
+        None => return Ok(()),
+    };
+    let content_size = sync::content_size(&content);
+    if content_size > DEFAULT_MAX_CLIPBOARD_BYTES {
+        debug!("clipboard content is over limit, skipping this update");
+        return Ok(());
+    }
+    let hash = sync::hash_content(&content);
+    if sync::suppress_matches(shared.suppress.lock().await.as_ref(), &hash) {
+        return Ok(());
+    }
+
+    let should_broadcast = {
+        let snapshot = shared.snapshot.lock().await;
+        match snapshot.as_ref() {
+            Some(current) => current.hash != hash,
+            None => true,
+        }
+    };
+    if !should_broadcast {
+        return Ok(());
+    }
+
+    let new_snapshot = sync::snapshot_from_content(content);
+    info!(
+        hash = %new_snapshot.hash,
+        size = new_snapshot.size,
+        content_type = new_snapshot.content_type(),
+        "local clipboard changed"
+    );
+    let outbound = outbound_for_snapshot(&new_snapshot);
+    *shared.snapshot.lock().await = Some(new_snapshot);
+    broadcast(shared, outbound).await;
+    Ok(())
+}
+
+async fn broadcast(shared: Shared, message: OutboundMessage) {
+    let peers = shared.peers.lock().await.clone();
+    for (node_id, session) in peers {
+        log_outbound(&node_id, &session.addr, &message);
+        if session.sender.send(message.clone()).await.is_err() {
+            debug!("peer sender channel closed for {node_id}");
+        }
+    }
+}
+
+async fn handle_discovered_peer(shared: Shared, peer: DiscoveredPeer) -> Result<()> {
+    let node_id = shared.state.lock().await.identity.node_id.to_string();
+    if peer.node_id == node_id {
+        return Ok(());
+    }
+    {
+        let mut state = shared.state.lock().await;
+        discovery::update_peer_cache(&mut state, &peer)?;
+    }
+    if shared.peers.lock().await.contains_key(&peer.node_id) {
+        return Ok(());
+    }
+    if should_gate_peer_activation(&shared)
+        && shared.pending_peers.lock().await.contains(&peer.node_id)
+    {
+        return Ok(());
+    }
+    let stream = TcpStream::connect(peer.addr).await?;
+    info!(peer_addr = %peer.addr, "connected to peer over TCP");
+    tokio::spawn(handle_outgoing(
+        shared,
+        stream,
+        Some(peer.node_id),
+        Some(peer.device_name),
+        peer.addr.to_string(),
+    ));
+    Ok(())
+}
+
+async fn handle_outgoing(
+    shared: Shared,
+    mut stream: TcpStream,
+    discovered_node_id: Option<String>,
+    discovered_device_name: Option<String>,
+    remote_addr: String,
+) -> Result<()> {
+    let pending_key = discovered_node_id
+        .clone()
+        .unwrap_or_else(|| remote_addr.clone());
+    if should_gate_peer_activation(&shared) && !mark_pending_peer(&shared, &pending_key).await {
+        return Ok(());
+    }
+
+    let ephemeral = EphemeralKeypair::generate();
+    let shared_for_result = shared.clone();
+    let pending_key_for_result = pending_key.clone();
+    let result = async move {
+        let init = build_initiate(&shared_for_result, &ephemeral).await?;
+        transport::write_message(&mut stream, MSG_INITIATE, &init).await?;
+        let (msg_type, payload) = transport::read_frame(&mut stream).await?;
+        if msg_type != MSG_INITIATE_ACK {
+            return Err(anyhow!("expected initiate ack"));
+        }
+        let ack = InitiateAck::decode(payload.as_slice())?;
+        if !ack.accepted {
+            return Err(anyhow!("peer rejected connection: {}", ack.reason));
+        }
+        verify_peer_handshake(&ack.node_id, &ack.public_key, &ack.ephemeral_public_key, &ack.handshake_signature)?;
+        let remote_node_id = if ack.node_id.is_empty() {
+            discovered_node_id
+                .clone()
+                .unwrap_or_else(|| "unknown".to_string())
+        } else {
+            ack.node_id.clone()
+        };
+        let remote_device_name = if ack.device_name.is_empty() {
+            discovered_device_name.unwrap_or_else(|| "unknown-device".to_string())
+        } else {
+            ack.device_name.clone()
+        };
+
+        match effective_encryption_mode(&shared_for_result) {
+            EncryptionMode::Off => {}
+            EncryptionMode::Enforce if shared_for_result.setup_mode => {
+                let mut state = shared_for_result.state.lock().await;
+                let is_new = state.trust_peer(&remote_node_id, &ack.public_key)?;
+                if is_new {
+                    info!(
+                        peer = %remote_node_id,
+                        device_name = %remote_device_name,
+                        "trusted peer during setup mode (outbound)"
+                    );
+                }
+            }
+            EncryptionMode::Enforce => {
+                let state = shared_for_result.state.lock().await;
+                if !state.verify_peer(&remote_node_id, &ack.public_key) {
+                    return Err(anyhow!(
+                        "peer {} is not trusted in enforce mode; run encrypt setup first",
+                        remote_node_id
+                    ));
+                }
+            }
+        }
+        let session_crypto = Arc::new(SessionCrypto::from_shared_secret(
+            ephemeral.diffie_hellman(&ack.ephemeral_public_key)?,
+            true,
+        )?);
+
+        if should_gate_peer_activation(&shared_for_result) {
+            activate_peer(&shared_for_result, &pending_key_for_result, &remote_node_id).await;
+        }
+        if should_gate_peer_activation(&shared_for_result) {
+            info!(
+                peer_addr = %remote_addr,
+                peer_id = %remote_node_id,
+                "encrypted handshake done, peer is connected"
+            );
+        } else {
+            info!(
+                peer_addr = %remote_addr,
+                peer_id = %remote_node_id,
+                "plain handshake done, peer is connected"
+            );
+        }
+        run_session(
+            shared_for_result,
+            stream,
+            Some(remote_node_id),
+            Some(remote_addr),
+            ack.clipboard,
+            Some(session_crypto),
+        )
+        .await
+    }
+    .await;
+
+    if should_gate_peer_activation(&shared) && result.is_err() {
+        remove_pending_peer(&shared, &pending_key).await;
+    }
+    result
+}
+
+async fn handle_incoming(shared: Shared, mut stream: TcpStream, accepted_addr: SocketAddr) -> Result<()> {
+    let remote_addr = accepted_addr.to_string();
+    info!(peer_addr = %remote_addr, "peer connected over TCP");
+    if should_gate_peer_activation(&shared) && !mark_pending_peer(&shared, &remote_addr).await {
+        return Ok(());
+    }
+
+    let shared_for_result = shared.clone();
+    let remote_addr_for_result = remote_addr.clone();
+    let result = async move {
+        let (msg_type, payload) = transport::read_frame(&mut stream).await?;
+        match msg_type {
+            MSG_LIST_PEERS => {
+                if should_gate_peer_activation(&shared_for_result) {
+                    remove_pending_peer(&shared_for_result, &remote_addr_for_result).await;
+                }
+                return handle_list_peers(shared_for_result, stream).await;
+            }
+            MSG_CONNECT_PEER => {
+                if should_gate_peer_activation(&shared_for_result) {
+                    remove_pending_peer(&shared_for_result, &remote_addr_for_result).await;
+                }
+                return handle_connect_peer(shared_for_result, stream, payload).await;
+            }
+            _ => {}
+        }
+        if msg_type != MSG_INITIATE {
+            return Err(anyhow!("expected initiate"));
+        }
+        let init = Initiate::decode(payload.as_slice())?;
+        verify_peer_handshake(
+            &init.node_id,
+            &init.public_key,
+            &init.ephemeral_public_key,
+            &init.handshake_signature,
+        )?;
+        let ephemeral = EphemeralKeypair::generate();
+        let ack = build_ack(&shared_for_result, &init, &remote_addr_for_result, &ephemeral).await?;
+        transport::write_message(&mut stream, MSG_INITIATE_ACK, &ack).await?;
+        if !ack.accepted {
+            return Ok(());
+        }
+        let session_crypto = Arc::new(SessionCrypto::from_shared_secret(
+            ephemeral.diffie_hellman(&init.ephemeral_public_key)?,
+            false,
+        )?);
+        if should_gate_peer_activation(&shared_for_result) {
+            activate_peer(&shared_for_result, &remote_addr_for_result, &init.node_id).await;
+        }
+        if should_gate_peer_activation(&shared_for_result) {
+            info!(
+                peer_addr = %remote_addr_for_result,
+                peer_id = %init.node_id,
+                "encrypted handshake done, peer is connected"
+            );
+        } else {
+            info!(
+                peer_addr = %remote_addr_for_result,
+                peer_id = %init.node_id,
+                "plain handshake done, peer is connected"
+            );
+        }
+        run_session(
+            shared_for_result,
+            stream,
+            Some(init.node_id),
+            Some(remote_addr_for_result),
+            init.clipboard,
+            Some(session_crypto),
+        )
+        .await
+    }
+    .await;
+
+    if should_gate_peer_activation(&shared) && result.is_err() {
+        remove_pending_peer(&shared, &remote_addr).await;
+    }
+    result
+}
+
+async fn handle_list_peers(shared: Shared, mut stream: TcpStream) -> Result<()> {
+    let state = shared.state.lock().await;
+    let active: HashSet<String> = shared.peers.lock().await.keys().cloned().collect();
+    let peers = state
+        .peers
+        .values()
+        .map(|peer| PeerInfo {
+            node_id: peer.node_id.clone(),
+            device_name: peer.device_name.clone(),
+            addr: peer.last_known_ip.clone(),
+            capabilities_bits: 0,
+            connected: active.contains(&peer.node_id),
+        })
+        .collect();
+    transport::write_message(&mut stream, MSG_LIST_PEERS_RESPONSE, &ListPeersResponse { peers }).await
+}
+
+async fn handle_connect_peer(shared: Shared, mut stream: TcpStream, payload: Vec<u8>) -> Result<()> {
+    let request = ConnectPeerRequest::decode(payload.as_slice())?;
+    let target = resolve_connect_target(&shared.config, &request.target)?;
+    let response = match TcpStream::connect(&target).await {
+        Ok(peer_stream) => {
+            let addr = peer_stream
+                .peer_addr()
+                .map(|addr| addr.to_string())
+                .unwrap_or_else(|_| target.clone());
+            tokio::spawn(handle_outgoing(
+                shared,
+                peer_stream,
+                None,
+                None,
+                addr.clone(),
+            ));
+            ConnectPeerResponse {
+                accepted: true,
+                message: format!("connection attempt started for {target}"),
+                addr,
+            }
+        }
+        Err(err) => ConnectPeerResponse {
+            accepted: false,
+            message: format!("failed to connect to {target}: {err}"),
+            addr: target,
+        },
+    };
+    transport::write_message(&mut stream, MSG_CONNECT_PEER_RESPONSE, &response).await
+}
+
+async fn run_session(
+    shared: Shared,
+    stream: TcpStream,
+    remote_node_id: Option<String>,
+    remote_addr: Option<String>,
+    remote_summary: Option<ClipboardSummary>,
+    session_crypto: Option<Arc<SessionCrypto>>,
+) -> Result<()> {
+    let remote_node_id = remote_node_id.unwrap_or_else(|| "unknown".to_string());
+    let remote_addr = remote_addr.unwrap_or_else(|| "unknown".to_string());
+    let (tx, mut rx) = mpsc::channel::<OutboundMessage>(32);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    if let Some(old_session) = shared.peers.lock().await.insert(
+        remote_node_id.clone(),
+        PeerSession {
+            addr: remote_addr.clone(),
+            sender: tx,
+            shutdown: shutdown_tx.clone(),
+        },
+    ) {
+        let _ = old_session.shutdown.send(true);
+        info!(
+            peer = %remote_node_id,
+            old_peer_addr = %old_session.addr,
+            new_peer_addr = %remote_addr,
+            "replaced existing peer session with newer connection"
+        );
+    }
+
+    if should_send_initial(&shared, remote_summary.as_ref()).await {
+        if let Some(snapshot) = shared.snapshot.lock().await.clone() {
+            let message = outbound_for_snapshot(&snapshot);
+            if let Some(session) = shared.peers.lock().await.get(&remote_node_id).cloned() {
+                log_outbound(&remote_node_id, &session.addr, &message);
+                let _ = session.sender.send(message).await;
+            }
+        }
+    }
+
+    let (mut reader, mut writer) = stream.into_split();
+    let mut write_shutdown_rx = shutdown_rx.clone();
+    let writer_crypto = session_crypto.clone();
+    let write_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                changed = write_shutdown_rx.changed() => {
+                    if changed.is_ok() && *write_shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                maybe_message = rx.recv() => {
+                    let Some(message) = maybe_message else {
+                        break;
+                    };
+                    if write_outbound_message(&mut writer, message, writer_crypto.as_deref()).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let shared_reader = shared.clone();
+    let remote_for_cleanup = remote_node_id.clone();
+    let remote_for_reader = remote_node_id.clone();
+    let remote_addr_for_cleanup = remote_addr.clone();
+    let remote_addr_for_reader = remote_addr.clone();
+    let mut read_shutdown_rx = shutdown_rx.clone();
+    let reader_crypto = session_crypto.clone();
+    let read_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                changed = read_shutdown_rx.changed() => {
+                    if changed.is_ok() && *read_shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                read = async {
+                    let version = reader.read_u8().await?;
+                    let msg_type = reader.read_u8().await?;
+                    let len = reader.read_u32().await? as usize;
+                    let mut payload = vec![0; len];
+                    reader.read_exact(&mut payload).await?;
+                    let payload = if let Some(crypto) = reader_crypto.as_deref() {
+                        crypto.decrypt(msg_type, &payload)?
+                    } else {
+                        payload
+                    };
+                    Ok::<_, anyhow::Error>((version, msg_type, payload))
+                } => {
+                    let (version, msg_type, payload) = read?;
+                    if version != PROTOCOL_VERSION {
+                        return Err(anyhow!("unsupported protocol version"));
+                    }
+                    match msg_type {
+                        MSG_CLIPBOARD_OFFER => {
+                            let offer = ClipboardOffer::decode(payload.as_slice())?;
+                            handle_clipboard_offer(shared_reader.clone(), &remote_for_reader, &remote_addr_for_reader, offer).await?;
+                        }
+                        MSG_CLIPBOARD_FETCH => {
+                            let fetch = ClipboardFetch::decode(payload.as_slice())?;
+                            handle_clipboard_fetch(shared_reader.clone(), &remote_for_reader, &remote_addr_for_reader, fetch).await?;
+                        }
+                        MSG_CLIPBOARD_DATA => {
+                            let data = ClipboardData::decode(payload.as_slice())?;
+                            handle_clipboard_data(shared_reader.clone(), &remote_addr_for_reader, data).await?;
+                        }
+                        MSG_ERROR => {
+                            let err = ErrorMessage::decode(payload.as_slice())?;
+                            warn!("peer error {}: {}", err.code, err.message);
+                        }
+                        _ => warn!("got unknown message type {}, skipping", msg_type),
+                    }
+                }
+            }
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), anyhow::Error>(())
+    });
+
+    let _ = tokio::join!(write_task, read_task);
+    let mut peers = shared.peers.lock().await;
+    let should_remove = peers
+        .get(&remote_for_cleanup)
+        .map(|session| session.addr == remote_addr_for_cleanup)
+        .unwrap_or(false);
+    if should_remove {
+        peers.remove(&remote_for_cleanup);
+    }
+    Ok(())
+}
+
+async fn handle_clipboard_offer(
+    shared: Shared,
+    remote_node_id: &str,
+    remote_addr: &str,
+    offer: ClipboardOffer,
+) -> Result<()> {
+    info!(peer_addr = %remote_addr, content_type = %offer.content_type, "got clipboard offer");
+
+    if offer.content_type != CONTENT_TYPE_IMAGE_RGBA {
+        return Ok(());
+    }
+
+    let local = shared.snapshot.lock().await.clone();
+    if !sync::should_accept_remote(
+        local.as_ref(),
+        &offer.content_hash,
+        offer.content_size,
+        offer.age_ms,
+        shared.config.conflict_window_ms,
+    ) {
+        info!(
+            peer_addr = %remote_addr,
+            "skipping clipboard offer due to local conflict rules"
+        );
+        return Ok(());
+    }
+
+    if let Some(session) = shared.peers.lock().await.get(remote_node_id).cloned() {
+        let fetch = sync::make_fetch(&offer.content_hash);
+        log_outbound(remote_node_id, &session.addr, &OutboundMessage::Fetch(fetch.clone()));
+        let _ = session.sender.send(OutboundMessage::Fetch(fetch)).await;
+    }
+
+    Ok(())
+}
+
+async fn handle_clipboard_fetch(
+    shared: Shared,
+    remote_node_id: &str,
+    remote_addr: &str,
+    fetch: ClipboardFetch,
+) -> Result<()> {
+    info!(peer_addr = %remote_addr, "got clipboard fetch request");
+
+    let snapshot = shared.snapshot.lock().await.clone();
+    let Some(snapshot) = snapshot else {
+        return Ok(());
+    };
+    if snapshot.hash != fetch.content_hash {
+        return Ok(());
+    }
+
+    if let Some(session) = shared.peers.lock().await.get(remote_node_id).cloned() {
+        let data = snapshot.data();
+        log_outbound(remote_node_id, &session.addr, &OutboundMessage::Data(data.clone()));
+        let _ = session.sender.send(OutboundMessage::Data(data)).await;
+    }
+
+    Ok(())
+}
+
+async fn handle_clipboard_data(shared: Shared, remote_addr: &str, data: ClipboardData) -> Result<()> {
+    info!(peer_addr = %remote_addr, content_type = %data.content_type, "got clipboard update");
+    if data.content.len() > DEFAULT_MAX_CLIPBOARD_BYTES {
+        warn!(
+            size = data.content.len(),
+            limit = DEFAULT_MAX_CLIPBOARD_BYTES,
+            "rejecting clipboard update because it is too large"
+        );
+        return Ok(());
+    }
+
+    let Some(content) = sync::content_from_wire(
+        &data.content_type,
+        data.image_width,
+        data.image_height,
+        data.content,
+    ) else {
+        warn!(content_type = %data.content_type, "rejecting clipboard update: unsupported content type");
+        return Ok(());
+    };
+
+    let calculated_hash = sync::hash_content(&content);
+    if calculated_hash != data.content_hash {
+        warn!(
+            advertised_hash = %data.content_hash,
+            calculated_hash = %calculated_hash,
+            "rejecting clipboard update: hash check failed"
+        );
+        return Ok(());
+    }
+
+    let local = shared.snapshot.lock().await.clone();
+    if !sync::should_accept_remote(
+        local.as_ref(),
+        &data.content_hash,
+        data.content_size,
+        data.age_ms,
+        shared.config.conflict_window_ms,
+    ) {
+        info!(
+            "skipping clipboard update due to local conflict rules"
+        );
+        return Ok(());
+    }
+
+    clipboard::write(&content)?;
+    let snapshot = sync::snapshot_from_content(content);
+    info!(
+        hash = %snapshot.hash,
+        size = snapshot.size,
+        content_type = snapshot.content_type(),
+        "applied remote clipboard update locally"
+    );
+    *shared.suppress.lock().await =
+        Some(sync::make_suppress(snapshot.hash.clone(), shared.config.suppress_window_ms));
+    *shared.snapshot.lock().await = Some(snapshot);
+    Ok(())
+}
+
+async fn build_initiate(shared: &Shared, ephemeral: &EphemeralKeypair) -> Result<Initiate> {
+    let state = shared.state.lock().await;
+    Ok(Initiate {
+        node_id: state.identity.node_id.to_string(),
+        device_name: shared.config.device_name.clone(),
+        protocol_version: 1,
+        capabilities_bits: local_capabilities_bits() as u32,
+        clipboard: shared.snapshot.lock().await.as_ref().map(|s| s.summary()),
+        public_key: state.identity.public_key.clone(),
+        ephemeral_public_key: ephemeral.public_hex(),
+        handshake_signature: crypto::sign_handshake(
+            &state.identity.private_key,
+            &state.identity.node_id.to_string(),
+            &state.identity.public_key,
+            &ephemeral.public_hex(),
+        )?,
+    })
+}
+
+async fn build_ack(
+    shared: &Shared,
+    init: &Initiate,
+    remote_addr: &str,
+    ephemeral: &EphemeralKeypair,
+) -> Result<InitiateAck> {
+    let (accepted, reason) = evaluate_incoming_peer(shared, init, remote_addr).await?;
+    let state = shared.state.lock().await;
+    Ok(InitiateAck {
+        accepted,
+        reason,
+        selected_protocol_version: 1,
+        capabilities_bits: local_capabilities_bits() as u32,
+        clipboard: shared.snapshot.lock().await.as_ref().map(|s| s.summary()),
+        node_id: state.identity.node_id.to_string(),
+        device_name: shared.config.device_name.clone(),
+        public_key: state.identity.public_key.clone(),
+        ephemeral_public_key: ephemeral.public_hex(),
+        handshake_signature: crypto::sign_handshake(
+            &state.identity.private_key,
+            &state.identity.node_id.to_string(),
+            &state.identity.public_key,
+            &ephemeral.public_hex(),
+        )?,
+    })
+}
+
+async fn should_send_initial(shared: &Shared, remote: Option<&ClipboardSummary>) -> bool {
+    let local = shared.snapshot.lock().await;
+    let Some(local) = local.as_ref() else {
+        return false;
+    };
+    let Some(remote) = remote else {
+        return true;
+    };
+    if local.hash == remote.content_hash {
+        return false;
+    }
+    remote.age_ms + shared.config.conflict_window_ms < local.updated_at.elapsed().as_millis() as u64
+}
+
+fn initial_snapshot() -> Result<Option<ClipboardSnapshot>> {
+    let content = match clipboard::read()? {
+        Some(content) => content,
+        None => return Ok(None),
+    };
+    Ok(Some(sync::snapshot_from_content(content)))
+}
+
+fn outbound_for_snapshot(snapshot: &ClipboardSnapshot) -> OutboundMessage {
+    match snapshot.content {
+        ClipboardContent::Text(_) => OutboundMessage::Data(snapshot.data()),
+        ClipboardContent::Image(_) => OutboundMessage::Offer(snapshot.offer()),
+    }
+}
+
+async fn evaluate_incoming_peer(shared: &Shared, init: &Initiate, remote_addr: &str) -> Result<(bool, String)> {
+    match effective_encryption_mode(shared) {
+        EncryptionMode::Off => Ok((true, String::new())),
+        EncryptionMode::Enforce if shared.setup_mode => {
+            let mut state = shared.state.lock().await;
+            let is_new = state.trust_peer(&init.node_id, &init.public_key)?;
+            if is_new {
+                info!(
+                    peer = %init.node_id,
+                    peer_addr = %remote_addr,
+                    "trusted peer was enrolled during setup"
+                );
+            }
+            Ok((true, String::new()))
+        }
+        EncryptionMode::Enforce => {
+            let state = shared.state.lock().await;
+            if state.verify_peer(&init.node_id, &init.public_key) {
+                Ok((true, String::new()))
+            } else {
+                warn!(
+                    peer = %init.node_id,
+                    peer_addr = %remote_addr,
+                    "blocked untrusted peer in enforce mode"
+                );
+                Ok((false, "peer is not trusted; run encrypt setup first".to_string()))
+            }
+        }
+    }
+}
+
+fn effective_encryption_mode(shared: &Shared) -> EncryptionMode {
+    shared.config.encryption.clone()
+}
+
+fn should_gate_peer_activation(shared: &Shared) -> bool {
+    matches!(effective_encryption_mode(shared), EncryptionMode::Enforce)
+}
+
+async fn mark_pending_peer(shared: &Shared, key: &str) -> bool {
+    let mut pending = shared.pending_peers.lock().await;
+    pending.insert(key.to_string())
+}
+
+async fn remove_pending_peer(shared: &Shared, key: &str) {
+    shared.pending_peers.lock().await.remove(key);
+}
+
+async fn activate_peer(shared: &Shared, pending_key: &str, active_key: &str) {
+    let mut pending = shared.pending_peers.lock().await;
+    pending.remove(pending_key);
+    if pending_key != active_key {
+        pending.remove(active_key);
+    }
+}
+
+fn verify_peer_handshake(
+    node_id: &str,
+    public_key: &str,
+    ephemeral_public_key: &str,
+    handshake_signature: &str,
+) -> Result<()> {
+    crypto::verify_handshake_signature(
+        public_key,
+        node_id,
+        public_key,
+        ephemeral_public_key,
+        handshake_signature,
+    )
+}
+
+fn log_outbound(_peer: &str, peer_addr: &str, message: &OutboundMessage) {
+    match message {
+        OutboundMessage::Offer(offer) => info!(
+            peer_addr = %peer_addr,
+            content_type = %offer.content_type,
+            "sending clipboard offer to peer"
+        ),
+        OutboundMessage::Fetch(_fetch) => info!(
+            peer_addr = %peer_addr,
+            "asking peer to send clipboard data"
+        ),
+        OutboundMessage::Data(data) => info!(
+            peer_addr = %peer_addr,
+            content_type = %data.content_type,
+            "sending clipboard update to peer"
+        ),
+    }
+}
+
+async fn write_outbound_message(
+    writer: &mut OwnedWriteHalf,
+    message: OutboundMessage,
+    session_crypto: Option<&SessionCrypto>,
+) -> Result<()> {
+    let (msg_type, payload) = match message {
+        OutboundMessage::Offer(offer) => (MSG_CLIPBOARD_OFFER, offer.encode_to_vec()),
+        OutboundMessage::Fetch(fetch) => (MSG_CLIPBOARD_FETCH, fetch.encode_to_vec()),
+        OutboundMessage::Data(data) => (MSG_CLIPBOARD_DATA, data.encode_to_vec()),
+    };
+    let payload = if let Some(crypto) = session_crypto {
+        crypto.encrypt(msg_type, &payload)?
+    } else {
+        payload
+    };
+    if payload.len() > u32::MAX as usize {
+        return Err(anyhow!("payload too large"));
+    }
+    writer.write_u8(PROTOCOL_VERSION).await?;
+    writer.write_u8(msg_type).await?;
+    writer.write_u32(payload.len() as u32).await?;
+    writer.write_all(&payload).await?;
+    Ok(())
+}
+
+fn configured_port(cfg: &AppConfig) -> Result<u16> {
+    cfg.listen_addr
+        .rsplit(':')
+        .next()
+        .ok_or_else(|| anyhow!("invalid listen_addr {}", cfg.listen_addr))?
+        .parse()
+        .map_err(|e| anyhow!("invalid listen port: {e}"))
+}
+
+fn resolve_connect_target(cfg: &AppConfig, target: &str) -> Result<String> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err(anyhow!("empty connect target"));
+    }
+
+    if target.starts_with('[') || target.matches(':').count() == 1 {
+        return Ok(target.to_string());
+    }
+
+    let port = configured_port(cfg)?;
+    Ok(format!("{target}:{port}"))
+}
