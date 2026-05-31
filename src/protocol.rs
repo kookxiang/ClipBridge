@@ -10,6 +10,7 @@ pub const MSG_LIST_PEERS: u8 = 6;
 pub const MSG_LIST_PEERS_RESPONSE: u8 = 7;
 pub const MSG_CONNECT_PEER: u8 = 8;
 pub const MSG_CONNECT_PEER_RESPONSE: u8 = 9;
+pub const MSG_KEEP_ALIVE: u8 = 10;
 pub const MSG_ERROR: u8 = 255;
 
 #[derive(Clone, PartialEq, Message)]

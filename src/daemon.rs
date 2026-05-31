@@ -1,8 +1,11 @@
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
-    sync::Arc,
-    time::Duration,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
 };
 
 use anyhow::{anyhow, Result};
@@ -27,13 +30,16 @@ use crate::{
         ClipboardData, ClipboardFetch, ClipboardOffer, ClipboardSummary, ConnectPeerRequest,
         ConnectPeerResponse, ErrorMessage, Initiate, InitiateAck, ListPeersResponse, PeerInfo,
         MSG_CLIPBOARD_DATA, MSG_CLIPBOARD_FETCH, MSG_CLIPBOARD_OFFER, MSG_CONNECT_PEER,
-        MSG_CONNECT_PEER_RESPONSE, MSG_ERROR, MSG_INITIATE, MSG_INITIATE_ACK, MSG_LIST_PEERS,
-        MSG_LIST_PEERS_RESPONSE, PROTOCOL_VERSION,
+        MSG_CONNECT_PEER_RESPONSE, MSG_ERROR, MSG_INITIATE, MSG_INITIATE_ACK, MSG_KEEP_ALIVE,
+        MSG_LIST_PEERS, MSG_LIST_PEERS_RESPONSE, PROTOCOL_VERSION,
     },
     state::AppState,
     sync::{self, ClipboardSnapshot, SuppressState, CONTENT_TYPE_IMAGE_RGBA},
     transport,
 };
+
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Clone)]
 struct Shared {
@@ -51,6 +57,7 @@ enum OutboundMessage {
     Offer(ClipboardOffer),
     Fetch(ClipboardFetch),
     Data(ClipboardData),
+    KeepAlive,
 }
 
 #[derive(Clone)]
@@ -201,14 +208,44 @@ async fn handle_discovered_peer(shared: Shared, peer: DiscoveredPeer) -> Result<
     }
     let stream = TcpStream::connect(peer.addr).await?;
     info!(peer_addr = %peer.addr, "connected to peer over TCP");
-    tokio::spawn(handle_outgoing(
+    spawn_outgoing_session(
         shared,
         stream,
         Some(peer.node_id),
         Some(peer.device_name),
         peer.addr.to_string(),
-    ));
+    );
     Ok(())
+}
+
+fn spawn_outgoing_session(
+    shared: Shared,
+    stream: TcpStream,
+    discovered_node_id: Option<String>,
+    discovered_device_name: Option<String>,
+    remote_addr: String,
+) {
+    let peer_for_log = discovered_node_id
+        .clone()
+        .unwrap_or_else(|| remote_addr.clone());
+    let addr_for_log = remote_addr.clone();
+    tokio::spawn(async move {
+        if let Err(err) = handle_outgoing(
+            shared,
+            stream,
+            discovered_node_id,
+            discovered_device_name,
+            remote_addr,
+        )
+        .await
+        {
+            warn!(
+                peer = %peer_for_log,
+                peer_addr = %addr_for_log,
+                "outgoing peer session failed: {err:#}"
+            );
+        }
+    });
 }
 
 async fn handle_outgoing(
@@ -421,13 +458,7 @@ async fn handle_connect_peer(shared: Shared, mut stream: TcpStream, payload: Vec
                 .peer_addr()
                 .map(|addr| addr.to_string())
                 .unwrap_or_else(|_| target.clone());
-            tokio::spawn(handle_outgoing(
-                shared,
-                peer_stream,
-                None,
-                None,
-                addr.clone(),
-            ));
+            spawn_outgoing_session(shared, peer_stream, None, None, addr.clone());
             ConnectPeerResponse {
                 accepted: true,
                 message: format!("connection attempt started for {target}"),
@@ -455,6 +486,8 @@ async fn run_session(
     let remote_addr = remote_addr.unwrap_or_else(|| "unknown".to_string());
     let (tx, mut rx) = mpsc::channel::<OutboundMessage>(32);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let last_keepalive = Arc::new(Mutex::new(Instant::now()));
+    let reconnect_needed = Arc::new(AtomicBool::new(false));
     if let Some(old_session) = shared.peers.lock().await.insert(
         remote_node_id.clone(),
         PeerSession {
@@ -484,8 +517,17 @@ async fn run_session(
 
     let (mut reader, mut writer) = stream.into_split();
     let mut write_shutdown_rx = shutdown_rx.clone();
+    let write_shutdown_tx = shutdown_tx.clone();
     let writer_crypto = session_crypto.clone();
-    let write_task = tokio::spawn(async move {
+    let writer_last_keepalive = last_keepalive.clone();
+    let writer_reconnect_needed = reconnect_needed.clone();
+    let writer_remote_node_id = remote_node_id.clone();
+    let writer_remote_addr = remote_addr.clone();
+    let mut write_task = tokio::spawn(async move {
+        let mut keepalive_ticker = time::interval_at(
+            time::Instant::now() + KEEPALIVE_INTERVAL,
+            KEEPALIVE_INTERVAL,
+        );
         loop {
             tokio::select! {
                 changed = write_shutdown_rx.changed() => {
@@ -493,11 +535,42 @@ async fn run_session(
                         break;
                     }
                 }
+                _ = keepalive_ticker.tick() => {
+                    let elapsed = writer_last_keepalive.lock().await.elapsed();
+                    if elapsed >= KEEPALIVE_TIMEOUT {
+                        warn!(
+                            peer = %writer_remote_node_id,
+                            peer_addr = %writer_remote_addr,
+                            elapsed_secs = elapsed.as_secs(),
+                            "peer keepalive timed out"
+                        );
+                        writer_reconnect_needed.store(true, Ordering::SeqCst);
+                        let _ = write_shutdown_tx.send(true);
+                        break;
+                    }
+                    if let Err(err) = write_outbound_message(&mut writer, OutboundMessage::KeepAlive, writer_crypto.as_deref()).await {
+                        warn!(
+                            peer = %writer_remote_node_id,
+                            peer_addr = %writer_remote_addr,
+                            "failed to send keepalive to peer: {err:#}"
+                        );
+                        writer_reconnect_needed.store(true, Ordering::SeqCst);
+                        let _ = write_shutdown_tx.send(true);
+                        break;
+                    }
+                }
                 maybe_message = rx.recv() => {
                     let Some(message) = maybe_message else {
                         break;
                     };
-                    if write_outbound_message(&mut writer, message, writer_crypto.as_deref()).await.is_err() {
+                    if let Err(err) = write_outbound_message(&mut writer, message, writer_crypto.as_deref()).await {
+                        warn!(
+                            peer = %writer_remote_node_id,
+                            peer_addr = %writer_remote_addr,
+                            "failed to send message to peer: {err:#}"
+                        );
+                        writer_reconnect_needed.store(true, Ordering::SeqCst);
+                        let _ = write_shutdown_tx.send(true);
                         break;
                     }
                 }
@@ -511,8 +584,11 @@ async fn run_session(
     let remote_addr_for_cleanup = remote_addr.clone();
     let remote_addr_for_reader = remote_addr.clone();
     let mut read_shutdown_rx = shutdown_rx.clone();
+    let read_shutdown_tx = shutdown_tx.clone();
     let reader_crypto = session_crypto.clone();
-    let read_task = tokio::spawn(async move {
+    let reader_last_keepalive = last_keepalive.clone();
+    let reader_reconnect_needed = reconnect_needed.clone();
+    let mut read_task = tokio::spawn(async move {
         loop {
             tokio::select! {
                 changed = read_shutdown_rx.changed() => {
@@ -533,11 +609,27 @@ async fn run_session(
                     };
                     Ok::<_, anyhow::Error>((version, msg_type, payload))
                 } => {
-                    let (version, msg_type, payload) = read?;
+                    let (version, msg_type, payload) = match read {
+                        Ok(frame) => frame,
+                        Err(err) => {
+                            warn!(
+                                peer = %remote_for_reader,
+                                peer_addr = %remote_addr_for_reader,
+                                "failed to read from peer: {err:#}"
+                            );
+                            reader_reconnect_needed.store(true, Ordering::SeqCst);
+                            let _ = read_shutdown_tx.send(true);
+                            return Err(err);
+                        }
+                    };
                     if version != PROTOCOL_VERSION {
                         return Err(anyhow!("unsupported protocol version"));
                     }
                     match msg_type {
+                        MSG_KEEP_ALIVE => {
+                            *reader_last_keepalive.lock().await = Instant::now();
+                            debug!(peer_addr = %remote_addr_for_reader, "got peer keepalive");
+                        }
                         MSG_CLIPBOARD_OFFER => {
                             let offer = ClipboardOffer::decode(payload.as_slice())?;
                             handle_clipboard_offer(shared_reader.clone(), &remote_for_reader, &remote_addr_for_reader, offer).await?;
@@ -563,7 +655,48 @@ async fn run_session(
         Ok::<(), anyhow::Error>(())
     });
 
-    let _ = tokio::join!(write_task, read_task);
+    let write_finished = tokio::select! {
+        result = &mut write_task => {
+            if let Err(err) = result {
+                warn!(
+                    peer = %remote_for_cleanup,
+                    peer_addr = %remote_addr_for_cleanup,
+                    "peer session writer task failed: {err:#}"
+                );
+                reconnect_needed.store(true, Ordering::SeqCst);
+            }
+            let _ = shutdown_tx.send(true);
+            true
+        }
+        result = &mut read_task => {
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    warn!(
+                        peer = %remote_for_cleanup,
+                        peer_addr = %remote_addr_for_cleanup,
+                        "peer session reader stopped: {err:#}"
+                    );
+                    reconnect_needed.store(true, Ordering::SeqCst);
+                }
+                Err(err) => {
+                    warn!(
+                        peer = %remote_for_cleanup,
+                        peer_addr = %remote_addr_for_cleanup,
+                        "peer session reader task failed: {err:#}"
+                    );
+                    reconnect_needed.store(true, Ordering::SeqCst);
+                }
+            }
+            let _ = shutdown_tx.send(true);
+            false
+        }
+    };
+    if write_finished {
+        let _ = read_task.await;
+    } else {
+        let _ = write_task.await;
+    }
     let mut peers = shared.peers.lock().await;
     let should_remove = peers
         .get(&remote_for_cleanup)
@@ -571,6 +704,11 @@ async fn run_session(
         .unwrap_or(false);
     if should_remove {
         peers.remove(&remote_for_cleanup);
+    }
+    drop(peers);
+
+    if should_remove && reconnect_needed.load(Ordering::SeqCst) {
+        spawn_reconnect_peer(shared, remote_for_cleanup, remote_addr_for_cleanup);
     }
     Ok(())
 }
@@ -609,6 +747,33 @@ async fn handle_clipboard_offer(
     }
 
     Ok(())
+}
+
+fn spawn_reconnect_peer(shared: Shared, remote_node_id: String, remote_addr: String) {
+    info!(
+        peer = %remote_node_id,
+        peer_addr = %remote_addr,
+        "trying to rebuild peer connection"
+    );
+
+    tokio::spawn(async move {
+        match TcpStream::connect(&remote_addr).await {
+            Ok(stream) => {
+                let peer_addr = stream
+                    .peer_addr()
+                    .map(|addr| addr.to_string())
+                    .unwrap_or_else(|_| remote_addr.clone());
+                spawn_outgoing_session(shared, stream, Some(remote_node_id), None, peer_addr);
+            }
+            Err(err) => {
+                warn!(
+                    peer = %remote_node_id,
+                    peer_addr = %remote_addr,
+                    "failed to reconnect to peer: {err:#}"
+                );
+            }
+        }
+    });
 }
 
 async fn handle_clipboard_fetch(
@@ -857,6 +1022,10 @@ fn log_outbound(_peer: &str, peer_addr: &str, message: &OutboundMessage) {
             content_type = %data.content_type,
             "sending clipboard update to peer"
         ),
+        OutboundMessage::KeepAlive => debug!(
+            peer_addr = %peer_addr,
+            "sending keepalive to peer"
+        ),
     }
 }
 
@@ -869,6 +1038,7 @@ async fn write_outbound_message(
         OutboundMessage::Offer(offer) => (MSG_CLIPBOARD_OFFER, offer.encode_to_vec()),
         OutboundMessage::Fetch(fetch) => (MSG_CLIPBOARD_FETCH, fetch.encode_to_vec()),
         OutboundMessage::Data(data) => (MSG_CLIPBOARD_DATA, data.encode_to_vec()),
+        OutboundMessage::KeepAlive => (MSG_KEEP_ALIVE, Vec::new()),
     };
     let payload = if let Some(crypto) = session_crypto {
         crypto.encrypt(msg_type, &payload)?
