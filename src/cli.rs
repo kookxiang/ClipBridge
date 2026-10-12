@@ -21,11 +21,13 @@ use crate::transport;
 #[command(about = "ClipBridge LAN clipboard sync CLI", version)]
 pub struct Cli {
     #[command(subcommand)]
-    pub command: Commands,
+    pub command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
 pub enum Commands {
+    /// Run clipboard synchronization with a system tray menu.
+    Tray,
     Daemon {
         #[command(subcommand)]
         command: DaemonCommands,
@@ -57,9 +59,7 @@ pub enum DaemonCommands {
 #[derive(Subcommand)]
 pub enum PeerCommands {
     List,
-    Connect {
-        target: String,
-    },
+    Connect { target: String },
 }
 
 #[derive(Subcommand)]
@@ -190,11 +190,9 @@ async fn daemon_control_stream(cfg: &AppConfig) -> Result<TcpStream> {
         .next()
         .ok_or_else(|| anyhow!("invalid listen_addr {}", cfg.listen_addr))?;
     let addr = format!("127.0.0.1:{port}");
-    TcpStream::connect(&addr).await.map_err(|e| {
-        anyhow!(
-            "can't reach local daemon at {addr}: {e}"
-        )
-    })
+    TcpStream::connect(&addr)
+        .await
+        .map_err(|e| anyhow!("can't reach local daemon at {addr}: {e}"))
 }
 
 async fn set_encryption_mode(mode: EncryptionMode) -> Result<()> {
@@ -227,7 +225,7 @@ async fn run_setup_mode() -> Result<()> {
 
     // Run key exchange mode
     match run_key_exchange_mode(&cfg).await {
-        Ok(_) => {},
+        Ok(_) => {}
         Err(e) => {
             println!("setup loop ran into an issue: {e}");
         }
@@ -282,19 +280,27 @@ async fn run_key_exchange_mode(cfg: &AppConfig) -> Result<()> {
     }
 }
 
-
 async fn connect_via_daemon(cfg: &AppConfig, target: String) -> Result<String> {
     let mut stream = daemon_control_stream(cfg).await?;
-    transport::write_message(&mut stream, MSG_CONNECT_PEER, &ConnectPeerRequest {
-        target: target.clone(),
-    }).await?;
+    transport::write_message(
+        &mut stream,
+        MSG_CONNECT_PEER,
+        &ConnectPeerRequest {
+            target: target.clone(),
+        },
+    )
+    .await?;
     let (msg_type, payload) = transport::read_frame(&mut stream).await?;
     if msg_type != MSG_CONNECT_PEER_RESPONSE {
         return Err(anyhow!("unexpected daemon response type {}", msg_type));
     }
     let response = ConnectPeerResponse::decode(payload.as_slice())?;
     if !response.accepted {
-        return Err(anyhow!("Connection to {} failed: {}", target, response.message));
+        return Err(anyhow!(
+            "Connection to {} failed: {}",
+            target,
+            response.message
+        ));
     }
     Ok(response.message)
 }

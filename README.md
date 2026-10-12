@@ -14,12 +14,15 @@ ClipBridge 是一个面向局域网的跨平台剪贴板同步工具。它通过
 - macOS LaunchAgent 后台启动
 - Windows 当前用户启动项
 - 可选的加密模式和可信设备登记
+- 系统托盘 / macOS 菜单栏图标和原生菜单
+- 托盘中暂停 / 恢复双向同步、查看已连接设备、打开日志目录
+- macOS / Windows 托盘登录时启动
 
 当前不支持：
 
 - 跨互联网同步
 - 云中继
-- GUI 或托盘菜单
+- 完整设置窗口和图形化配对
 - 文件、富文本、键鼠同步
 
 ## 安装
@@ -43,6 +46,43 @@ cargo run -- <command>
 ```
 
 ## 快速开始
+
+启动托盘界面（默认启用 `tray` 构建特性）：
+
+```bash
+clipbridge
+# 或显式指定
+clipbridge tray
+```
+
+托盘进程同时运行同步服务。macOS 显示菜单栏图标，Windows / Linux 显示系统托盘图标。菜单显示实际启动状态、加密模式和已连接设备；启动失败或菜单操作失败时，可展开「错误详情」查看原因。
+
+「暂停同步」会暂停发送和接收剪贴板内容，保留设备连接；后台确认暂停后才会勾选。托盘模式下已有发送若遇到阻塞，最多等待 30 秒超时。恢复后会重新读取并发送当前剪贴板。「退出 ClipBridge」会同时停止此进程的同步服务。
+
+托盘和 `daemon run` 使用相同的监听端口，请选择其中一种运行方式。若已有 daemon 或另一个托盘运行，先停止它；托盘会报告端口占用，不会启动第二个同步服务。已安装 CLI 后台启动项的用户，可先执行 `clipbridge daemon uninstall`（Windows 还需手动退出已有 daemon），再使用托盘菜单的「登录时启动」。
+
+托盘的「登录时启动」仅影响下次登录，使用独立的 LaunchAgent / 注册表项；退出后本次会话不会自动重启。开启前请把可执行文件放到长期保留的位置；它记录当前可执行文件的路径，不会复制程序。Linux 暂不提供此菜单操作。
+
+macOS 可以生成可双击启动的应用包：
+
+```bash
+./scripts/package-macos.sh
+open target/release/ClipBridge.app
+```
+
+生成的应用包尚未签名或公证，适合本地使用。
+
+如果只需要 CLI 和后台服务，可以不编译托盘依赖：
+
+```bash
+cargo build --release --no-default-features
+```
+
+Linux 的默认托盘后端需要 GTK 3 和 AppIndicator 开发库，例如 Debian / Ubuntu：
+
+```bash
+sudo apt install libgtk-3-dev libayatana-appindicator3-dev
+```
 
 在需要同步剪贴板的每台设备上启动 daemon：
 
@@ -178,6 +218,8 @@ CLIPBRIDGE_DATA_DIR=/path/to/data clipbridge daemon run
 ## 命令列表
 
 ```text
+clipbridge
+clipbridge tray
 clipbridge daemon run
 clipbridge daemon install
 clipbridge daemon uninstall

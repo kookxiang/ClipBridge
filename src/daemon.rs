@@ -20,10 +20,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     clipboard::{self, ClipboardContent},
-    config::{
-        local_capabilities_bits, AppConfig, EncryptionMode,
-        DEFAULT_MAX_CLIPBOARD_BYTES,
-    },
+    config::{local_capabilities_bits, AppConfig, EncryptionMode, DEFAULT_MAX_CLIPBOARD_BYTES},
     crypto::{self, EphemeralKeypair, SessionCrypto},
     discovery::{self, DiscoveredPeer},
     protocol::{
@@ -41,8 +38,51 @@ use crate::{
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
+struct DiscoveryGuard(Option<mdns_sd::ServiceDaemon>);
+
+impl Drop for DiscoveryGuard {
+    fn drop(&mut self) {
+        if let Some(service) = &self.0 {
+            let _ = service.shutdown();
+        }
+    }
+}
+
+/// Serializes pause changes with clipboard writes and outbound frames.
+#[derive(Clone, Default)]
+pub struct SyncControl {
+    paused: Arc<Mutex<bool>>,
+    resumed: Arc<AtomicBool>,
+    pause_requested: Arc<AtomicBool>,
+    interactive: bool,
+}
+
+impl SyncControl {
+    #[cfg(any(feature = "tray", test))]
+    pub fn for_tray() -> Self {
+        Self {
+            interactive: true,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(any(feature = "tray", test))]
+    pub async fn set_paused(&self, paused: bool) {
+        if paused {
+            self.pause_requested.store(true, Ordering::SeqCst);
+        }
+        let mut current = self.paused.lock().await;
+        if *current && !paused {
+            self.resumed.store(true, Ordering::SeqCst);
+        }
+        *current = paused;
+        self.pause_requested.store(paused, Ordering::SeqCst);
+    }
+}
+
 #[derive(Clone)]
 struct Shared {
+    control: SyncControl,
     config: AppConfig,
     setup_mode: bool,
     state: Arc<Mutex<AppState>>,
@@ -73,16 +113,30 @@ pub async fn run() -> Result<()> {
 }
 
 pub async fn run_with_config(config: AppConfig) -> Result<()> {
-    run_inner(config, false).await
+    run_inner(config, false, SyncControl::default(), None).await
 }
 
 pub async fn run_setup_daemon(config: AppConfig) -> Result<()> {
-    run_inner(config, true).await
+    run_inner(config, true, SyncControl::default(), None).await
 }
 
-async fn run_inner(config: AppConfig, setup_mode: bool) -> Result<()> {
-    let state = AppState::load()?;
+#[cfg(feature = "tray")]
+pub async fn run_with_control(
+    config: AppConfig,
+    control: SyncControl,
+    status: watch::Sender<Vec<String>>,
+) -> Result<()> {
+    run_inner(config, false, control, Some(status)).await
+}
+
+async fn run_inner(
+    config: AppConfig,
+    setup_mode: bool,
+    control: SyncControl,
+    status: Option<watch::Sender<Vec<String>>>,
+) -> Result<()> {
     let listener = TcpListener::bind(&config.listen_addr).await?;
+    let state = AppState::load()?;
     let local_addr = listener.local_addr()?;
     info!("daemon is listening on {local_addr}");
 
@@ -93,6 +147,7 @@ async fn run_inner(config: AppConfig, setup_mode: bool) -> Result<()> {
     }
 
     let shared = Shared {
+        control,
         config,
         setup_mode,
         state: Arc::new(Mutex::new(state)),
@@ -102,8 +157,10 @@ async fn run_inner(config: AppConfig, setup_mode: bool) -> Result<()> {
         peers: Arc::new(Mutex::new(HashMap::new())),
     };
 
+    let mut discovery_guard = DiscoveryGuard(None);
     if shared.config.mdns_enabled {
         let service = mdns_sd::ServiceDaemon::new()?;
+        discovery_guard.0 = Some(service.clone());
         {
             let state = shared.state.lock().await;
             discovery::register(&service, &shared.config, &state)?;
@@ -122,10 +179,26 @@ async fn run_inner(config: AppConfig, setup_mode: bool) -> Result<()> {
 
     tokio::spawn(clipboard_watch_loop(shared.clone()));
 
+    let mut status_tick = time::interval(Duration::from_secs(2));
     loop {
-        let (stream, addr) = listener.accept().await?;
-        debug!("accepted incoming connection from {addr}");
-        tokio::spawn(handle_incoming(shared.clone(), stream, addr));
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, addr) = accepted?;
+                debug!("accepted incoming connection from {addr}");
+                tokio::spawn(handle_incoming(shared.clone(), stream, addr));
+            }
+            _ = status_tick.tick(), if status.is_some() => {
+                let state = shared.state.lock().await;
+                let peers = shared.peers.lock().await;
+                let mut labels: Vec<_> = peers.iter().map(|(id, session)| {
+                    let name = state.peers.get(id)
+                        .map(|peer| peer.device_name.as_str()).unwrap_or(id);
+                    format!("{name} ({})", session.addr)
+                }).collect();
+                labels.sort();
+                status.as_ref().unwrap().send_replace(labels);
+            }
+        }
     }
 }
 
@@ -141,6 +214,10 @@ async fn clipboard_watch_loop(shared: Shared) {
 }
 
 async fn poll_clipboard(shared: Shared) -> Result<()> {
+    let paused = shared.control.paused.lock().await;
+    if *paused || shared.control.pause_requested.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     let content = match clipboard::read()? {
         Some(content) => content,
         None => return Ok(()),
@@ -155,7 +232,8 @@ async fn poll_clipboard(shared: Shared) -> Result<()> {
         return Ok(());
     }
 
-    let should_broadcast = {
+    let resumed = shared.control.resumed.swap(false, Ordering::SeqCst);
+    let should_broadcast = resumed || {
         let snapshot = shared.snapshot.lock().await;
         match snapshot.as_ref() {
             Some(current) => current.hash != hash,
@@ -175,6 +253,7 @@ async fn poll_clipboard(shared: Shared) -> Result<()> {
     );
     let outbound = outbound_for_snapshot(&new_snapshot);
     *shared.snapshot.lock().await = Some(new_snapshot);
+    drop(paused);
     broadcast(shared, outbound).await;
     Ok(())
 }
@@ -276,7 +355,12 @@ async fn handle_outgoing(
         if !ack.accepted {
             return Err(anyhow!("peer rejected connection: {}", ack.reason));
         }
-        verify_peer_handshake(&ack.node_id, &ack.public_key, &ack.ephemeral_public_key, &ack.handshake_signature)?;
+        verify_peer_handshake(
+            &ack.node_id,
+            &ack.public_key,
+            &ack.ephemeral_public_key,
+            &ack.handshake_signature,
+        )?;
         let remote_node_id = if ack.node_id.is_empty() {
             discovered_node_id
                 .clone()
@@ -352,7 +436,11 @@ async fn handle_outgoing(
     result
 }
 
-async fn handle_incoming(shared: Shared, mut stream: TcpStream, accepted_addr: SocketAddr) -> Result<()> {
+async fn handle_incoming(
+    shared: Shared,
+    mut stream: TcpStream,
+    accepted_addr: SocketAddr,
+) -> Result<()> {
     let remote_addr = accepted_addr.to_string();
     info!(peer_addr = %remote_addr, "peer connected over TCP");
     if should_gate_peer_activation(&shared) && !mark_pending_peer(&shared, &remote_addr).await {
@@ -389,7 +477,13 @@ async fn handle_incoming(shared: Shared, mut stream: TcpStream, accepted_addr: S
             &init.handshake_signature,
         )?;
         let ephemeral = EphemeralKeypair::generate();
-        let ack = build_ack(&shared_for_result, &init, &remote_addr_for_result, &ephemeral).await?;
+        let ack = build_ack(
+            &shared_for_result,
+            &init,
+            &remote_addr_for_result,
+            &ephemeral,
+        )
+        .await?;
         transport::write_message(&mut stream, MSG_INITIATE_ACK, &ack).await?;
         if !ack.accepted {
             return Ok(());
@@ -446,10 +540,19 @@ async fn handle_list_peers(shared: Shared, mut stream: TcpStream) -> Result<()> 
             connected: active.contains(&peer.node_id),
         })
         .collect();
-    transport::write_message(&mut stream, MSG_LIST_PEERS_RESPONSE, &ListPeersResponse { peers }).await
+    transport::write_message(
+        &mut stream,
+        MSG_LIST_PEERS_RESPONSE,
+        &ListPeersResponse { peers },
+    )
+    .await
 }
 
-async fn handle_connect_peer(shared: Shared, mut stream: TcpStream, payload: Vec<u8>) -> Result<()> {
+async fn handle_connect_peer(
+    shared: Shared,
+    mut stream: TcpStream,
+    payload: Vec<u8>,
+) -> Result<()> {
     let request = ConnectPeerRequest::decode(payload.as_slice())?;
     let target = resolve_connect_target(&shared.config, &request.target)?;
     let response = match TcpStream::connect(&target).await {
@@ -523,6 +626,7 @@ async fn run_session(
     let writer_reconnect_needed = reconnect_needed.clone();
     let writer_remote_node_id = remote_node_id.clone();
     let writer_remote_addr = remote_addr.clone();
+    let writer_control = shared.control.clone();
     let mut write_task = tokio::spawn(async move {
         let mut keepalive_ticker = time::interval_at(
             time::Instant::now() + KEEPALIVE_INTERVAL,
@@ -563,7 +667,7 @@ async fn run_session(
                     let Some(message) = maybe_message else {
                         break;
                     };
-                    if let Err(err) = write_outbound_message(&mut writer, message, writer_crypto.as_deref()).await {
+                    if let Err(err) = write_if_syncing(&writer_control, &mut writer, message, writer_crypto.as_deref()).await {
                         warn!(
                             peer = %writer_remote_node_id,
                             peer_addr = %writer_remote_addr,
@@ -719,6 +823,9 @@ async fn handle_clipboard_offer(
     remote_addr: &str,
     offer: ClipboardOffer,
 ) -> Result<()> {
+    if *shared.control.paused.lock().await {
+        return Ok(());
+    }
     info!(peer_addr = %remote_addr, content_type = %offer.content_type, "got clipboard offer");
 
     if offer.content_type != CONTENT_TYPE_IMAGE_RGBA {
@@ -742,7 +849,11 @@ async fn handle_clipboard_offer(
 
     if let Some(session) = shared.peers.lock().await.get(remote_node_id).cloned() {
         let fetch = sync::make_fetch(&offer.content_hash);
-        log_outbound(remote_node_id, &session.addr, &OutboundMessage::Fetch(fetch.clone()));
+        log_outbound(
+            remote_node_id,
+            &session.addr,
+            &OutboundMessage::Fetch(fetch.clone()),
+        );
         let _ = session.sender.send(OutboundMessage::Fetch(fetch)).await;
     }
 
@@ -782,6 +893,9 @@ async fn handle_clipboard_fetch(
     remote_addr: &str,
     fetch: ClipboardFetch,
 ) -> Result<()> {
+    if *shared.control.paused.lock().await {
+        return Ok(());
+    }
     info!(peer_addr = %remote_addr, "got clipboard fetch request");
 
     let snapshot = shared.snapshot.lock().await.clone();
@@ -794,14 +908,26 @@ async fn handle_clipboard_fetch(
 
     if let Some(session) = shared.peers.lock().await.get(remote_node_id).cloned() {
         let data = snapshot.data();
-        log_outbound(remote_node_id, &session.addr, &OutboundMessage::Data(data.clone()));
+        log_outbound(
+            remote_node_id,
+            &session.addr,
+            &OutboundMessage::Data(data.clone()),
+        );
         let _ = session.sender.send(OutboundMessage::Data(data)).await;
     }
 
     Ok(())
 }
 
-async fn handle_clipboard_data(shared: Shared, remote_addr: &str, data: ClipboardData) -> Result<()> {
+async fn handle_clipboard_data(
+    shared: Shared,
+    remote_addr: &str,
+    data: ClipboardData,
+) -> Result<()> {
+    let paused = shared.control.paused.lock().await;
+    if *paused || shared.control.pause_requested.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     info!(peer_addr = %remote_addr, content_type = %data.content_type, "got clipboard update");
     if data.content.len() > DEFAULT_MAX_CLIPBOARD_BYTES {
         warn!(
@@ -840,9 +966,7 @@ async fn handle_clipboard_data(shared: Shared, remote_addr: &str, data: Clipboar
         data.age_ms,
         shared.config.conflict_window_ms,
     ) {
-        info!(
-            "skipping clipboard update due to local conflict rules"
-        );
+        info!("skipping clipboard update due to local conflict rules");
         return Ok(());
     }
 
@@ -854,8 +978,10 @@ async fn handle_clipboard_data(shared: Shared, remote_addr: &str, data: Clipboar
         content_type = snapshot.content_type(),
         "applied remote clipboard update locally"
     );
-    *shared.suppress.lock().await =
-        Some(sync::make_suppress(snapshot.hash.clone(), shared.config.suppress_window_ms));
+    *shared.suppress.lock().await = Some(sync::make_suppress(
+        snapshot.hash.clone(),
+        shared.config.suppress_window_ms,
+    ));
     *shared.snapshot.lock().await = Some(snapshot);
     Ok(())
 }
@@ -935,7 +1061,11 @@ fn outbound_for_snapshot(snapshot: &ClipboardSnapshot) -> OutboundMessage {
     }
 }
 
-async fn evaluate_incoming_peer(shared: &Shared, init: &Initiate, remote_addr: &str) -> Result<(bool, String)> {
+async fn evaluate_incoming_peer(
+    shared: &Shared,
+    init: &Initiate,
+    remote_addr: &str,
+) -> Result<(bool, String)> {
     match effective_encryption_mode(shared) {
         EncryptionMode::Off => Ok((true, String::new())),
         EncryptionMode::Enforce if shared.setup_mode => {
@@ -960,7 +1090,10 @@ async fn evaluate_incoming_peer(shared: &Shared, init: &Initiate, remote_addr: &
                     peer_addr = %remote_addr,
                     "blocked untrusted peer in enforce mode"
                 );
-                Ok((false, "peer is not trusted; run encrypt setup first".to_string()))
+                Ok((
+                    false,
+                    "peer is not trusted; run encrypt setup first".to_string(),
+                ))
             }
         }
     }
@@ -1055,6 +1188,30 @@ async fn write_outbound_message(
     Ok(())
 }
 
+async fn write_if_syncing(
+    control: &SyncControl,
+    writer: &mut OwnedWriteHalf,
+    message: OutboundMessage,
+    crypto: Option<&SessionCrypto>,
+) -> Result<()> {
+    if !control.interactive {
+        return write_outbound_message(writer, message, crypto).await;
+    }
+    let paused = control.paused.lock().await;
+    if (*paused || control.pause_requested.load(Ordering::SeqCst))
+        && !matches!(message, OutboundMessage::KeepAlive)
+    {
+        return Ok(());
+    }
+    // Bound GUI pause confirmation without changing the headless daemon's transfer policy.
+    time::timeout(
+        Duration::from_secs(30),
+        write_outbound_message(writer, message, crypto),
+    )
+    .await
+    .map_err(|_| anyhow!("peer write timed out"))?
+}
+
 fn configured_port(cfg: &AppConfig) -> Result<u16> {
     cfg.listen_addr
         .rsplit(':')
@@ -1076,4 +1233,73 @@ fn resolve_connect_target(cfg: &AppConfig, target: &str) -> Result<String> {
 
     let port = configured_port(cfg)?;
     Ok(format!("{target}:{port}"))
+}
+
+#[cfg(test)]
+mod tray_control_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pause_blocks_clipboard_frames_but_preserves_keepalive_and_resume() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut reader = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let (_, mut writer) = stream.into_split();
+        let control = SyncControl::for_tray();
+        let snapshot = sync::snapshot_from_content(ClipboardContent::Text("test clipboard".into()));
+        control.set_paused(true).await;
+        for message in [
+            OutboundMessage::Data(snapshot.data()),
+            OutboundMessage::Offer(snapshot.offer()),
+            OutboundMessage::Fetch(sync::make_fetch(&snapshot.hash)),
+        ] {
+            write_if_syncing(&control, &mut writer, message, None)
+                .await
+                .unwrap();
+        }
+        write_if_syncing(&control, &mut writer, OutboundMessage::KeepAlive, None)
+            .await
+            .unwrap();
+        let (kind, payload) = transport::read_frame(&mut reader).await.unwrap();
+        assert_eq!(kind, MSG_KEEP_ALIVE);
+        assert!(payload.is_empty());
+        assert!(time::timeout(Duration::from_millis(30), reader.read_u8())
+            .await
+            .is_err());
+
+        control.set_paused(false).await;
+        assert!(control.resumed.load(Ordering::SeqCst));
+        write_if_syncing(
+            &control,
+            &mut writer,
+            OutboundMessage::Data(snapshot.data()),
+            None,
+        )
+        .await
+        .unwrap();
+        let (kind, payload) = transport::read_frame(&mut reader).await.unwrap();
+        assert_eq!(kind, MSG_CLIPBOARD_DATA);
+        assert_eq!(
+            ClipboardData::decode(payload.as_slice()).unwrap().content,
+            b"test clipboard"
+        );
+    }
+
+    #[tokio::test]
+    async fn pause_waits_for_an_in_progress_clipboard_operation() {
+        let control = SyncControl::for_tray();
+        let guard = control.paused.lock().await;
+        let clone = control.clone();
+        let task = tokio::spawn(async move {
+            clone.set_paused(true).await;
+        });
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+        assert!(control.pause_requested.load(Ordering::SeqCst));
+        drop(guard);
+        task.await.unwrap();
+        assert!(*control.paused.lock().await);
+    }
 }

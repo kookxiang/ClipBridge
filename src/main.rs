@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(feature = "tray", target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 mod cli;
 mod clipboard;
 mod config;
@@ -9,19 +14,51 @@ mod service;
 mod state;
 mod sync;
 mod transport;
+#[cfg(all(
+    feature = "tray",
+    any(target_os = "macos", target_os = "windows", target_os = "linux")
+))]
+mod tray;
 
 use anyhow::Result;
 use clap::Parser;
 use cli::{Cli, Commands};
 use tracing_appender::non_blocking::WorkerGuard;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // Release GUI launches should not open a console; CLI commands reuse their caller's.
+    #[cfg(all(feature = "tray", target_os = "windows", not(debug_assertions)))]
+    if std::env::args_os().nth(1).is_some_and(|arg| arg != "tray") {
+        unsafe {
+            windows_sys::Win32::System::Console::AttachConsole(
+                windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            );
+        }
+    }
     let _log_guard = init_tracing()?;
 
     let cli = Cli::parse();
 
-    match cli.command {
+    let command = cli.command.unwrap_or(Commands::Tray);
+    if matches!(command, Commands::Tray) {
+        #[cfg(all(
+            feature = "tray",
+            any(target_os = "macos", target_os = "windows", target_os = "linux")
+        ))]
+        return tray::run();
+        #[cfg(not(all(
+            feature = "tray",
+            any(target_os = "macos", target_os = "windows", target_os = "linux")
+        )))]
+        anyhow::bail!("tray support is unavailable; build with the tray feature on a desktop platform or use daemon run");
+    }
+
+    tokio::runtime::Runtime::new()?.block_on(run_command(command))
+}
+
+async fn run_command(command: Commands) -> Result<()> {
+    match command {
+        Commands::Tray => unreachable!("tray runs on the main thread"),
         Commands::Daemon { command } => match command {
             cli::DaemonCommands::Run => daemon::run().await,
             cli::DaemonCommands::Install => cli::service_install().await,
@@ -73,8 +110,10 @@ fn init_tracing() -> Result<Option<WorkerGuard>> {
         }
         Err(_) => {
             tracing_subscriber::fmt()
-                .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| "clipbridge=info".into()))
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| "clipbridge=info".into()),
+                )
                 .with_target(false)
                 .compact()
                 .init();
