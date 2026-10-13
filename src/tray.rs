@@ -6,7 +6,7 @@ use tao::{
     event_loop::{ControlFlow, EventLoopBuilder},
     platform::run_return::EventLoopExtRunReturn,
 };
-use tokio::sync::watch;
+use tokio::sync::{mpsc, oneshot, watch};
 use tray_icon::{
     menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu},
     Icon, TrayIcon, TrayIconBuilder,
@@ -14,7 +14,7 @@ use tray_icon::{
 
 use crate::{
     config::AppConfig,
-    daemon::{self, SyncControl},
+    daemon::{self, RescanReport, SyncControl},
     service,
 };
 
@@ -23,6 +23,7 @@ enum TrayEvent {
     Menu(MenuEvent),
     Peers(Vec<String>),
     Paused(bool),
+    Rescanned(Result<RescanReport, String>),
     Autostart(Result<bool, String>),
     Error(String),
     Stopped(String),
@@ -34,12 +35,15 @@ struct TrayUi {
     status: MenuItem,
     peers: Submenu,
     pause: CheckMenuItem,
+    rescan: MenuItem,
     autostart: CheckMenuItem,
     logs: MenuItem,
     error: Submenu,
     quit: MenuItem,
     paused: bool,
     pause_pending: bool,
+    rescan_pending: bool,
+    mdns_enabled: bool,
     stopped: bool,
     peer_labels: Vec<String>,
 }
@@ -64,6 +68,15 @@ impl TrayUi {
         let peers = Submenu::new("已连接设备（0）", true);
         peers.append(&MenuItem::new("暂无连接", false, None))?;
         let pause = CheckMenuItem::new("暂停同步", false, false, None);
+        let rescan = MenuItem::new(
+            if config.mdns_enabled {
+                "重新扫描并连接"
+            } else {
+                "重新扫描并连接（mDNS 已关闭）"
+            },
+            false,
+            None,
+        );
         let supported = cfg!(any(target_os = "macos", target_os = "windows"));
         let autostart = CheckMenuItem::new(
             if supported {
@@ -83,6 +96,7 @@ impl TrayUi {
             &device,
             &encryption,
             &peers,
+            &rescan,
             &PredefinedMenuItem::separator(),
             &pause,
             &autostart,
@@ -105,12 +119,15 @@ impl TrayUi {
             status,
             peers,
             pause,
+            rescan,
             autostart,
             logs,
             error,
             quit,
             paused: false,
             pause_pending: false,
+            rescan_pending: false,
+            mdns_enabled: config.mdns_enabled,
             stopped: false,
             peer_labels: Vec::new(),
         })
@@ -139,6 +156,8 @@ impl TrayUi {
             "状态：同步中"
         });
         self.pause.set_enabled(!self.pause_pending);
+        self.rescan
+            .set_enabled(self.mdns_enabled && !self.rescan_pending);
         if labels == self.peer_labels {
             return Ok(());
         }
@@ -176,6 +195,8 @@ pub fn run() -> Result<()> {
     let control = SyncControl::for_tray();
     let (status_tx, status_rx) = watch::channel(Vec::new());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (rescan_tx, rescan_rx) = mpsc::channel(1);
+    let mut rescan_rx = Some(rescan_rx);
     let mut daemon_task = None;
     let mut ui = None;
     let mut startup_error = None;
@@ -198,9 +219,10 @@ pub fn run() -> Result<()> {
                 let daemon_control = control.clone();
                 let sender = status_tx.clone();
                 let mut shutdown = shutdown_rx.clone();
+                let rescans = rescan_rx.take().unwrap();
                 daemon_task = Some(runtime.spawn(async move {
                     tokio::select! {
-                        result = daemon::run_with_control(daemon_config, daemon_control.clone(), sender) => {
+                        result = daemon::run_with_control(daemon_config, daemon_control.clone(), sender, rescans) => {
                             daemon_control.set_paused(true).await;
                             let message = match result {
                                 Err(err) => format!("{err:#}。若已有 daemon 运行，请先停止它再启动托盘。"),
@@ -256,6 +278,26 @@ pub fn run() -> Result<()> {
                         });
                         Ok(())
                     }
+                    TrayEvent::Menu(event) if event.id == *ui.rescan.id() => {
+                        if ui.stopped || ui.rescan_pending || !ui.mdns_enabled { return; }
+                        ui.rescan_pending = true;
+                        ui.rescan.set_text("正在扫描并连接…");
+                        ui.rescan.set_enabled(false);
+                        let sender = rescan_tx.clone();
+                        let proxy = proxy.clone();
+                        runtime.spawn(async move {
+                            let (response, result) = oneshot::channel();
+                            let outcome = async {
+                                sender.send(response).await
+                                    .map_err(|_| "同步服务已停止".to_string())?;
+                                result.await
+                                    .map_err(|_| "扫描任务已停止".to_string())?
+                                    .map_err(|err| format!("{err:#}"))
+                            }.await;
+                            let _ = proxy.send_event(TrayEvent::Rescanned(outcome));
+                        });
+                        Ok(())
+                    }
                     TrayEvent::Menu(event) if event.id == *ui.autostart.id() => {
                         let enabled = ui.autostart.is_checked();
                         ui.autostart.set_checked(!enabled);
@@ -288,6 +330,25 @@ pub fn run() -> Result<()> {
                         ui.status.set_text(if paused { "状态：已暂停" } else { "状态：同步中" });
                         Ok(())
                     }
+                    TrayEvent::Rescanned(result) => {
+                        if ui.stopped { return; }
+                        ui.rescan_pending = false;
+                        ui.rescan.set_enabled(ui.mdns_enabled);
+                        match result {
+                            Ok(report) => {
+                                ui.rescan.set_text(rescan_label(&report));
+                                if report.failures.is_empty() {
+                                    Ok(())
+                                } else {
+                                    ui.show_error(&format!("扫描连接失败：{}", report.failures.join("；")))
+                                }
+                            }
+                            Err(err) => {
+                                ui.rescan.set_text("重新扫描并连接（扫描失败）");
+                                ui.show_error(&err)
+                            }
+                        }
+                    }
                     TrayEvent::Autostart(result) => {
                         ui.autostart.set_enabled(true);
                         match result {
@@ -299,6 +360,7 @@ pub fn run() -> Result<()> {
                         ui.stopped = true;
                         ui.status.set_text("状态：同步服务未运行");
                         ui.pause.set_enabled(false);
+                        ui.rescan.set_enabled(false);
                         ui.show_error(&message)
                     }
                     TrayEvent::Error(message) => ui.show_error(&message),
@@ -326,6 +388,18 @@ pub fn run() -> Result<()> {
         return Err(err);
     }
     Ok(())
+}
+
+fn rescan_label(report: &RescanReport) -> String {
+    if report.discovered == 0 {
+        "重新扫描并连接（未发现设备）".to_string()
+    } else if !report.failures.is_empty() {
+        format!("重新扫描并连接（{} 台失败）", report.failures.len())
+    } else if report.connecting == 0 {
+        format!("重新扫描并连接（发现 {} 台，无需重连）", report.discovered)
+    } else {
+        format!("重新扫描并连接（发起 {} 台连接）", report.connecting)
+    }
 }
 
 fn open_logs() -> Result<()> {
@@ -359,4 +433,44 @@ fn clipboard_icon() -> Result<Icon> {
         }
     }
     Ok(Icon::from_rgba(rgba, 32, 32)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rescan_results_distinguish_empty_existing_and_started_connections() {
+        assert_eq!(
+            rescan_label(&RescanReport::default()),
+            "重新扫描并连接（未发现设备）"
+        );
+        assert_eq!(
+            rescan_label(&RescanReport {
+                discovered: 2,
+                ..RescanReport::default()
+            }),
+            "重新扫描并连接（发现 2 台，无需重连）"
+        );
+        assert_eq!(
+            rescan_label(&RescanReport {
+                discovered: 2,
+                connecting: 1,
+                failures: vec![]
+            }),
+            "重新扫描并连接（发起 1 台连接）"
+        );
+    }
+
+    #[test]
+    fn rescan_partial_failure_is_visible_even_when_another_connection_started() {
+        assert_eq!(
+            rescan_label(&RescanReport {
+                discovered: 2,
+                connecting: 1,
+                failures: vec!["unreachable device".into()],
+            }),
+            "重新扫描并连接（1 台失败）"
+        );
+    }
 }

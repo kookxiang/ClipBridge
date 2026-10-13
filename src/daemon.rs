@@ -13,7 +13,8 @@ use prost::Message;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{tcp::OwnedWriteHalf, TcpListener, TcpStream},
-    sync::{mpsc, watch, Mutex},
+    sync::{mpsc, oneshot, watch, Mutex},
+    task::JoinSet,
     time,
 };
 use tracing::{debug, info, warn};
@@ -37,6 +38,16 @@ use crate::{
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const DISCOVERY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Default)]
+pub struct RescanReport {
+    pub discovered: usize,
+    pub connecting: usize,
+    pub failures: Vec<String>,
+}
+
+pub type RescanRequest = oneshot::Sender<Result<RescanReport>>;
 
 struct DiscoveryGuard(Option<mdns_sd::ServiceDaemon>);
 
@@ -113,11 +124,11 @@ pub async fn run() -> Result<()> {
 }
 
 pub async fn run_with_config(config: AppConfig) -> Result<()> {
-    run_inner(config, false, SyncControl::default(), None).await
+    run_inner(config, false, SyncControl::default(), None, None).await
 }
 
 pub async fn run_setup_daemon(config: AppConfig) -> Result<()> {
-    run_inner(config, true, SyncControl::default(), None).await
+    run_inner(config, true, SyncControl::default(), None, None).await
 }
 
 #[cfg(feature = "tray")]
@@ -125,8 +136,9 @@ pub async fn run_with_control(
     config: AppConfig,
     control: SyncControl,
     status: watch::Sender<Vec<String>>,
+    rescans: mpsc::Receiver<RescanRequest>,
 ) -> Result<()> {
-    run_inner(config, false, control, Some(status)).await
+    run_inner(config, false, control, Some(status), Some(rescans)).await
 }
 
 async fn run_inner(
@@ -134,6 +146,7 @@ async fn run_inner(
     setup_mode: bool,
     control: SyncControl,
     status: Option<watch::Sender<Vec<String>>>,
+    mut rescans: Option<mpsc::Receiver<RescanRequest>>,
 ) -> Result<()> {
     let listener = TcpListener::bind(&config.listen_addr).await?;
     let state = AppState::load()?;
@@ -182,6 +195,21 @@ async fn run_inner(
     let mut status_tick = time::interval(Duration::from_secs(2));
     loop {
         tokio::select! {
+            request = async {
+                match rescans.as_mut() {
+                    Some(receiver) => receiver.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(response) = request {
+                    let shared = shared.clone();
+                    tokio::spawn(async move {
+                        let _ = response.send(rescan_and_connect(shared).await);
+                    });
+                } else {
+                    rescans = None;
+                }
+            }
             accepted = listener.accept() => {
                 let (stream, addr) = accepted?;
                 debug!("accepted incoming connection from {addr}");
@@ -268,24 +296,67 @@ async fn broadcast(shared: Shared, message: OutboundMessage) {
     }
 }
 
-async fn handle_discovered_peer(shared: Shared, peer: DiscoveredPeer) -> Result<()> {
+async fn rescan_and_connect(shared: Shared) -> Result<RescanReport> {
+    anyhow::ensure!(shared.config.mdns_enabled, "mDNS 设备发现已关闭");
+    let discovered = discovery::discover_once().await?;
+    let node_id = shared.state.lock().await.identity.node_id.to_string();
+    let peers = unique_remote_peers(discovered, &node_id);
+    let mut report = RescanReport {
+        discovered: peers.len(),
+        ..RescanReport::default()
+    };
+    let mut attempts = JoinSet::new();
+    for peer in peers {
+        let shared = shared.clone();
+        attempts.spawn(async move {
+            let label = format!("{} ({})", peer.device_name, peer.addr);
+            (label, handle_discovered_peer(shared, peer).await)
+        });
+    }
+    while let Some(result) = attempts.join_next().await {
+        match result {
+            Ok((_, Ok(true))) => report.connecting += 1,
+            Ok((_, Ok(false))) => {}
+            Ok((label, Err(err))) => report.failures.push(format!("{label}：{err:#}")),
+            Err(err) => report.failures.push(format!("连接任务失败：{err}")),
+        }
+    }
+    report.failures.sort();
+    info!(
+        discovered = report.discovered,
+        connecting = report.connecting,
+        failed = report.failures.len(),
+        "manual device rescan finished; handshakes continue in background"
+    );
+    Ok(report)
+}
+
+fn unique_remote_peers(peers: Vec<DiscoveredPeer>, local_id: &str) -> Vec<DiscoveredPeer> {
+    let mut seen = HashSet::new();
+    peers
+        .into_iter()
+        .filter(|peer| peer.node_id != local_id && seen.insert(peer.node_id.clone()))
+        .collect()
+}
+
+async fn handle_discovered_peer(shared: Shared, peer: DiscoveredPeer) -> Result<bool> {
     let node_id = shared.state.lock().await.identity.node_id.to_string();
     if peer.node_id == node_id {
-        return Ok(());
+        return Ok(false);
     }
     {
         let mut state = shared.state.lock().await;
         discovery::update_peer_cache(&mut state, &peer)?;
     }
     if shared.peers.lock().await.contains_key(&peer.node_id) {
-        return Ok(());
+        return Ok(false);
     }
     if should_gate_peer_activation(&shared)
         && shared.pending_peers.lock().await.contains(&peer.node_id)
     {
-        return Ok(());
+        return Ok(false);
     }
-    let stream = TcpStream::connect(peer.addr).await?;
+    let stream = connect_discovered_peer(peer.addr).await?;
     info!(peer_addr = %peer.addr, "connected to peer over TCP");
     spawn_outgoing_session(
         shared,
@@ -294,7 +365,14 @@ async fn handle_discovered_peer(shared: Shared, peer: DiscoveredPeer) -> Result<
         Some(peer.device_name),
         peer.addr.to_string(),
     );
-    Ok(())
+    Ok(true)
+}
+
+async fn connect_discovered_peer(addr: SocketAddr) -> Result<TcpStream> {
+    time::timeout(DISCOVERY_CONNECT_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .map_err(|_| anyhow!("连接 {addr} 超时"))?
+        .map_err(|err| anyhow!("无法连接 {addr}：{err}"))
 }
 
 fn spawn_outgoing_session(
@@ -1238,6 +1316,48 @@ fn resolve_connect_target(cfg: &AppConfig, target: &str) -> Result<String> {
 #[cfg(test)]
 mod tray_control_tests {
     use super::*;
+
+    #[test]
+    fn rescan_excludes_self_and_duplicate_device_announcements() {
+        let peer = |id: &str, port| DiscoveredPeer {
+            node_id: id.into(),
+            device_name: id.into(),
+            addr: SocketAddr::from(([127, 0, 0, 1], port)),
+            capabilities_bits: 0,
+        };
+        let peers = unique_remote_peers(
+            vec![
+                peer("local", 1),
+                peer("remote-a", 2),
+                peer("remote-a", 3),
+                peer("remote-b", 4),
+            ],
+            "local",
+        );
+        assert_eq!(peers.len(), 2);
+        assert_eq!(peers[0].node_id, "remote-a");
+        assert_eq!(peers[0].addr.port(), 2);
+        assert_eq!(peers[1].node_id, "remote-b");
+    }
+
+    #[tokio::test]
+    async fn discovery_connect_opens_a_real_tcp_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = connect_discovered_peer(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (_, remote) = listener.accept().await.unwrap();
+        assert_eq!(stream.local_addr().unwrap(), remote);
+    }
+
+    #[tokio::test]
+    async fn discovery_connect_reports_unreachable_device() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let error = connect_discovered_peer(addr).await.unwrap_err();
+        assert!(error.to_string().contains(&addr.to_string()));
+    }
 
     #[tokio::test]
     async fn pause_blocks_clipboard_frames_but_preserves_keepalive_and_resume() {
