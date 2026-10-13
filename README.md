@@ -65,10 +65,21 @@ clipbridge tray
 
 托盘的「登录时启动」仅影响下次登录，使用独立的 LaunchAgent / 注册表项；退出后本次会话不会自动重启。开启前请把可执行文件放到长期保留的位置；它记录当前可执行文件的路径，不会复制程序。Linux 暂不提供此菜单操作。
 
-macOS 可以生成可双击启动的应用包：
+使用 Makefile 构建带托盘 GUI 的 Release：
 
 ```bash
-./scripts/package-macos.sh
+make mac
+make win
+```
+
+- `make mac`：在 macOS 上构建当前机器架构的 Release，生成 `target/release/ClipBridge.app`。打包脚本将可执行文件放入 `Contents/MacOS`，生成 `Info.plist`，并设置为菜单栏应用。
+- `make win`：默认构建 Windows x64 GNU 目标，生成 `target/x86_64-pc-windows-gnu/release/clipbridge.exe`。在 macOS 上交叉编译需要已安装 `x86_64-pc-windows-gnu` Rust target 和 MinGW-w64 链接器。
+
+Windows 本机使用 MSVC 工具链时，可以运行 `make win WIN_TARGET=x86_64-pc-windows-msvc`，输出对应 target 目录下的 `.exe`。两个目标都显式启用 `tray` 特性，并使用 `Cargo.lock` 锁定依赖。
+
+macOS 构建后可以双击应用包，或运行：
+
+```bash
 open target/release/ClipBridge.app
 ```
 

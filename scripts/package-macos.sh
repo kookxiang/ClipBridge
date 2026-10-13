@@ -7,7 +7,7 @@ if [ "$(uname -s)" != Darwin ]; then
 fi
 
 cd "$(dirname "$0")/.."
-cargo build --release --features tray
+cargo build --release --features tray --locked
 
 app_bundle="target/release/ClipBridge.app"
 mkdir -p "$app_bundle/Contents/MacOS"
