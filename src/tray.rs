@@ -16,6 +16,7 @@ use crate::{
     config::AppConfig,
     daemon::{self, RescanReport, SyncControl},
     service,
+    trust::{TrustEvent, TrustRequest},
 };
 
 #[derive(Debug)]
@@ -28,6 +29,7 @@ enum TrayEvent {
     Error(String),
     Stopped(String),
     Quit,
+    TrustRequested(TrustRequest),
 }
 
 struct TrayUi {
@@ -53,18 +55,7 @@ impl TrayUi {
         let menu = Menu::new();
         let status = MenuItem::new("状态：启动中…", false, None);
         let device = MenuItem::new(format!("设备：{}", config.device_name), false, None);
-        let encryption = MenuItem::new(
-            format!(
-                "加密：{}",
-                if config.encryption == crate::config::EncryptionMode::Enforce {
-                    "仅可信设备"
-                } else {
-                    "关闭"
-                }
-            ),
-            false,
-            None,
-        );
+        let encryption = MenuItem::new("加密：已启用", false, None);
         let peers = Submenu::new("已连接设备（0）", true);
         peers.append(&MenuItem::new("暂无连接", false, None))?;
         let pause = CheckMenuItem::new("暂停同步", false, false, None);
@@ -200,6 +191,19 @@ pub fn run() -> Result<()> {
     let mut daemon_task = None;
     let mut ui = None;
     let mut startup_error = None;
+    let (trust_tx, mut trust_rx) = mpsc::channel(16);
+    let trust_proxy = proxy.clone();
+    runtime.spawn(async move {
+        while let Some(event) = trust_rx.recv().await {
+            let event = match event {
+                TrustEvent::Request(request) => TrayEvent::TrustRequested(request),
+                TrustEvent::Error(message) => TrayEvent::Error(message),
+            };
+            if trust_proxy.send_event(event).is_err() {
+                break;
+            }
+        }
+    });
 
     event_loop.run_return(|event, _, flow| {
         *flow = ControlFlow::Wait;
@@ -220,9 +224,10 @@ pub fn run() -> Result<()> {
                 let sender = status_tx.clone();
                 let mut shutdown = shutdown_rx.clone();
                 let rescans = rescan_rx.take().unwrap();
+                let trust_events = trust_tx.clone();
                 daemon_task = Some(runtime.spawn(async move {
                     tokio::select! {
-                        result = daemon::run_with_control(daemon_config, daemon_control.clone(), sender, rescans) => {
+                        result = daemon::run_with_control(daemon_config, daemon_control.clone(), sender, rescans, trust_events) => {
                             daemon_control.set_paused(true).await;
                             let message = match result {
                                 Err(err) => format!("{err:#}。若已有 daemon 运行，请先停止它再启动托盘。"),
@@ -261,6 +266,12 @@ pub fn run() -> Result<()> {
             Event::UserEvent(event) => {
                 let Some(ui) = ui.as_mut() else { return; };
                 let result = match event {
+                    TrayEvent::TrustRequested(request) => {
+                        if ui.stopped || request.response.is_closed() { return; }
+                        let allowed = crate::dialog::confirm_trust(&request);
+                        let _ = request.response.send(allowed);
+                        Ok(())
+                    }
                     TrayEvent::Menu(event) if event.id == *ui.quit.id() => {
                         *flow = ControlFlow::Exit;
                         Ok(())

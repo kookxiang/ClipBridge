@@ -8,6 +8,11 @@ mod clipboard;
 mod config;
 mod crypto;
 mod daemon;
+#[cfg(all(
+    feature = "tray",
+    any(target_os = "macos", target_os = "windows", target_os = "linux")
+))]
+mod dialog;
 mod discovery;
 mod protocol;
 mod service;
@@ -19,6 +24,7 @@ mod transport;
     any(target_os = "macos", target_os = "windows", target_os = "linux")
 ))]
 mod tray;
+mod trust;
 
 use anyhow::Result;
 use clap::Parser;
@@ -71,7 +77,6 @@ async fn run_command(command: Commands) -> Result<()> {
             cli::PeerCommands::Connect { target } => cli::connect(target).await,
         },
         Commands::Status => cli::status().await,
-        Commands::Encrypt { command } => cli::encrypt(command).await,
         Commands::Config { command } => match command {
             cli::ConfigCommands::Show => cli::show_config().await,
         },

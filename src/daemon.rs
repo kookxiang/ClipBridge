@@ -21,7 +21,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     clipboard::{self, ClipboardContent},
-    config::{local_capabilities_bits, AppConfig, EncryptionMode, DEFAULT_MAX_CLIPBOARD_BYTES},
+    config::{local_capabilities_bits, trusted_peers_path, AppConfig, DEFAULT_MAX_CLIPBOARD_BYTES},
     crypto::{self, EphemeralKeypair, SessionCrypto},
     discovery::{self, DiscoveredPeer},
     protocol::{
@@ -34,6 +34,7 @@ use crate::{
     state::AppState,
     sync::{self, ClipboardSnapshot, SuppressState, CONTENT_TYPE_IMAGE_RGBA},
     transport,
+    trust::{TrustEvent, TrustManager},
 };
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -95,8 +96,8 @@ impl SyncControl {
 struct Shared {
     control: SyncControl,
     config: AppConfig,
-    setup_mode: bool,
     state: Arc<Mutex<AppState>>,
+    trust: Arc<TrustManager>,
     snapshot: Arc<Mutex<Option<ClipboardSnapshot>>>,
     suppress: Arc<Mutex<Option<SuppressState>>>,
     pending_peers: Arc<Mutex<HashSet<String>>>,
@@ -124,11 +125,7 @@ pub async fn run() -> Result<()> {
 }
 
 pub async fn run_with_config(config: AppConfig) -> Result<()> {
-    run_inner(config, false, SyncControl::default(), None, None).await
-}
-
-pub async fn run_setup_daemon(config: AppConfig) -> Result<()> {
-    run_inner(config, true, SyncControl::default(), None, None).await
+    run_inner(config, SyncControl::default(), None, None, None).await
 }
 
 #[cfg(feature = "tray")]
@@ -137,33 +134,42 @@ pub async fn run_with_control(
     control: SyncControl,
     status: watch::Sender<Vec<String>>,
     rescans: mpsc::Receiver<RescanRequest>,
+    trust_events: mpsc::Sender<TrustEvent>,
 ) -> Result<()> {
-    run_inner(config, false, control, Some(status), Some(rescans)).await
+    run_inner(
+        config,
+        control,
+        Some(status),
+        Some(rescans),
+        Some(trust_events),
+    )
+    .await
 }
 
 async fn run_inner(
     config: AppConfig,
-    setup_mode: bool,
     control: SyncControl,
     status: Option<watch::Sender<Vec<String>>>,
     mut rescans: Option<mpsc::Receiver<RescanRequest>>,
+    trust_events: Option<mpsc::Sender<TrustEvent>>,
 ) -> Result<()> {
     let listener = TcpListener::bind(&config.listen_addr).await?;
     let state = AppState::load()?;
     let local_addr = listener.local_addr()?;
     info!("daemon is listening on {local_addr}");
 
-    if setup_mode {
-        info!("setup mode is on: new peers can be enrolled for now");
-    } else if matches!(&config.encryption, EncryptionMode::Enforce) {
-        info!("enforce mode is on: only trusted peers can get in");
-    }
+    info!("encrypted connections require trusted device identities");
+    let trust = Arc::new(TrustManager::new(
+        state.trusted_peers.clone(),
+        trusted_peers_path()?,
+        trust_events,
+    ));
 
     let shared = Shared {
         control,
         config,
-        setup_mode,
         state: Arc::new(Mutex::new(state)),
+        trust,
         snapshot: Arc::new(Mutex::new(initial_snapshot()?)),
         suppress: Arc::new(Mutex::new(None)),
         pending_peers: Arc::new(Mutex::new(HashSet::new())),
@@ -351,9 +357,7 @@ async fn handle_discovered_peer(shared: Shared, peer: DiscoveredPeer) -> Result<
     if shared.peers.lock().await.contains_key(&peer.node_id) {
         return Ok(false);
     }
-    if should_gate_peer_activation(&shared)
-        && shared.pending_peers.lock().await.contains(&peer.node_id)
-    {
+    if shared.pending_peers.lock().await.contains(&peer.node_id) {
         return Ok(false);
     }
     let stream = connect_discovered_peer(peer.addr).await?;
@@ -412,106 +416,69 @@ async fn handle_outgoing(
     discovered_device_name: Option<String>,
     remote_addr: String,
 ) -> Result<()> {
+    let remote = stream.peer_addr()?;
     let pending_key = discovered_node_id
         .clone()
         .unwrap_or_else(|| remote_addr.clone());
-    if should_gate_peer_activation(&shared) && !mark_pending_peer(&shared, &pending_key).await {
+    if !mark_pending_peer(&shared, &pending_key).await {
         return Ok(());
     }
-
-    let ephemeral = EphemeralKeypair::generate();
-    let shared_for_result = shared.clone();
-    let pending_key_for_result = pending_key.clone();
-    let result = async move {
-        let init = build_initiate(&shared_for_result, &ephemeral).await?;
+    let handshake = async {
+        let ephemeral = EphemeralKeypair::generate();
+        let init = build_initiate(&shared, &ephemeral).await?;
         transport::write_message(&mut stream, MSG_INITIATE, &init).await?;
+        // The remote side may be waiting for its user's confirmation.
         let (msg_type, payload) = transport::read_frame(&mut stream).await?;
-        if msg_type != MSG_INITIATE_ACK {
-            return Err(anyhow!("expected initiate ack"));
-        }
+        anyhow::ensure!(msg_type == MSG_INITIATE_ACK, "expected initiate ack");
         let ack = InitiateAck::decode(payload.as_slice())?;
-        if !ack.accepted {
-            return Err(anyhow!("peer rejected connection: {}", ack.reason));
-        }
+        anyhow::ensure!(ack.accepted, "peer rejected connection: {}", ack.reason);
         verify_peer_handshake(
             &ack.node_id,
             &ack.public_key,
             &ack.ephemeral_public_key,
             &ack.handshake_signature,
         )?;
-        let remote_node_id = if ack.node_id.is_empty() {
-            discovered_node_id
-                .clone()
-                .unwrap_or_else(|| "unknown".to_string())
-        } else {
-            ack.node_id.clone()
-        };
-        let remote_device_name = if ack.device_name.is_empty() {
+        if let Some(expected) = &discovered_node_id {
+            anyhow::ensure!(
+                expected == &ack.node_id,
+                "discovered device identity does not match handshake"
+            );
+        }
+        let device_name = if ack.device_name.is_empty() {
             discovered_device_name.unwrap_or_else(|| "unknown-device".to_string())
         } else {
             ack.device_name.clone()
         };
-
-        match effective_encryption_mode(&shared_for_result) {
-            EncryptionMode::Off => {}
-            EncryptionMode::Enforce if shared_for_result.setup_mode => {
-                let mut state = shared_for_result.state.lock().await;
-                let is_new = state.trust_peer(&remote_node_id, &ack.public_key)?;
-                if is_new {
-                    info!(
-                        peer = %remote_node_id,
-                        device_name = %remote_device_name,
-                        "trusted peer during setup mode (outbound)"
-                    );
-                }
-            }
-            EncryptionMode::Enforce => {
-                let state = shared_for_result.state.lock().await;
-                if !state.verify_peer(&remote_node_id, &ack.public_key) {
-                    return Err(anyhow!(
-                        "peer {} is not trusted in enforce mode; run encrypt setup first",
-                        remote_node_id
-                    ));
-                }
-            }
-        }
+        anyhow::ensure!(
+            shared
+                .trust
+                .authorize(remote, &ack.node_id, &device_name, &ack.public_key)
+                .await?,
+            "user rejected peer {} ({})",
+            ack.node_id,
+            remote.ip()
+        );
         let session_crypto = Arc::new(SessionCrypto::from_shared_secret(
             ephemeral.diffie_hellman(&ack.ephemeral_public_key)?,
             true,
         )?);
-
-        if should_gate_peer_activation(&shared_for_result) {
-            activate_peer(&shared_for_result, &pending_key_for_result, &remote_node_id).await;
-        }
-        if should_gate_peer_activation(&shared_for_result) {
-            info!(
-                peer_addr = %remote_addr,
-                peer_id = %remote_node_id,
-                "encrypted handshake done, peer is connected"
-            );
-        } else {
-            info!(
-                peer_addr = %remote_addr,
-                peer_id = %remote_node_id,
-                "plain handshake done, peer is connected"
-            );
-        }
-        run_session(
-            shared_for_result,
-            stream,
-            Some(remote_node_id),
-            Some(remote_addr),
-            ack.clipboard,
-            Some(session_crypto),
-        )
-        .await
+        record_connected_peer(&shared, &ack.node_id, &device_name, remote).await?;
+        Ok::<_, anyhow::Error>((ack.node_id, ack.clipboard, session_crypto))
     }
     .await;
-
-    if should_gate_peer_activation(&shared) && result.is_err() {
-        remove_pending_peer(&shared, &pending_key).await;
-    }
-    result
+    // Also clear rejected/failed handshakes, so refusal cannot leave a pending peer behind.
+    remove_pending_peer(&shared, &pending_key).await;
+    let (node_id, clipboard, session_crypto) = handshake?;
+    info!(peer_addr = %remote_addr, peer_id = %node_id, "encrypted handshake done, peer is connected");
+    run_session(
+        shared,
+        stream,
+        Some(node_id),
+        Some(remote_addr),
+        clipboard,
+        session_crypto,
+    )
+    .await
 }
 
 async fn handle_incoming(
@@ -521,87 +488,79 @@ async fn handle_incoming(
 ) -> Result<()> {
     let remote_addr = accepted_addr.to_string();
     info!(peer_addr = %remote_addr, "peer connected over TCP");
-    if should_gate_peer_activation(&shared) && !mark_pending_peer(&shared, &remote_addr).await {
+    let (msg_type, payload) =
+        time::timeout(Duration::from_secs(10), transport::read_frame(&mut stream))
+            .await
+            .map_err(|_| anyhow!("initial peer frame timed out"))??;
+    match msg_type {
+        MSG_LIST_PEERS | MSG_CONNECT_PEER => {
+            anyhow::ensure!(
+                accepted_addr.ip().is_loopback(),
+                "daemon control requests must come from localhost"
+            );
+            return if msg_type == MSG_LIST_PEERS {
+                handle_list_peers(shared, stream).await
+            } else {
+                handle_connect_peer(shared, stream, payload).await
+            };
+        }
+        _ => {}
+    }
+    anyhow::ensure!(msg_type == MSG_INITIATE, "expected initiate");
+    let init = Initiate::decode(payload.as_slice())?;
+    verify_peer_handshake(
+        &init.node_id,
+        &init.public_key,
+        &init.ephemeral_public_key,
+        &init.handshake_signature,
+    )?;
+    if !mark_pending_peer(&shared, &remote_addr).await {
         return Ok(());
     }
-
-    let shared_for_result = shared.clone();
-    let remote_addr_for_result = remote_addr.clone();
-    let result = async move {
-        let (msg_type, payload) = transport::read_frame(&mut stream).await?;
-        match msg_type {
-            MSG_LIST_PEERS => {
-                if should_gate_peer_activation(&shared_for_result) {
-                    remove_pending_peer(&shared_for_result, &remote_addr_for_result).await;
-                }
-                return handle_list_peers(shared_for_result, stream).await;
-            }
-            MSG_CONNECT_PEER => {
-                if should_gate_peer_activation(&shared_for_result) {
-                    remove_pending_peer(&shared_for_result, &remote_addr_for_result).await;
-                }
-                return handle_connect_peer(shared_for_result, stream, payload).await;
-            }
-            _ => {}
-        }
-        if msg_type != MSG_INITIATE {
-            return Err(anyhow!("expected initiate"));
-        }
-        let init = Initiate::decode(payload.as_slice())?;
-        verify_peer_handshake(
-            &init.node_id,
-            &init.public_key,
-            &init.ephemeral_public_key,
-            &init.handshake_signature,
-        )?;
+    let handshake = async {
         let ephemeral = EphemeralKeypair::generate();
-        let ack = build_ack(
-            &shared_for_result,
-            &init,
-            &remote_addr_for_result,
-            &ephemeral,
-        )
-        .await?;
+        let ack = build_ack(&shared, &init, &remote_addr, &ephemeral).await?;
         transport::write_message(&mut stream, MSG_INITIATE_ACK, &ack).await?;
         if !ack.accepted {
-            return Ok(());
+            return Ok(None);
         }
         let session_crypto = Arc::new(SessionCrypto::from_shared_secret(
             ephemeral.diffie_hellman(&init.ephemeral_public_key)?,
             false,
         )?);
-        if should_gate_peer_activation(&shared_for_result) {
-            activate_peer(&shared_for_result, &remote_addr_for_result, &init.node_id).await;
-        }
-        if should_gate_peer_activation(&shared_for_result) {
-            info!(
-                peer_addr = %remote_addr_for_result,
-                peer_id = %init.node_id,
-                "encrypted handshake done, peer is connected"
-            );
-        } else {
-            info!(
-                peer_addr = %remote_addr_for_result,
-                peer_id = %init.node_id,
-                "plain handshake done, peer is connected"
-            );
-        }
-        run_session(
-            shared_for_result,
-            stream,
-            Some(init.node_id),
-            Some(remote_addr_for_result),
-            init.clipboard,
-            Some(session_crypto),
-        )
-        .await
+        record_connected_peer(&shared, &init.node_id, &init.device_name, accepted_addr).await?;
+        Ok::<_, anyhow::Error>(Some(session_crypto))
     }
     .await;
+    remove_pending_peer(&shared, &remote_addr).await;
+    let Some(session_crypto) = handshake? else {
+        return Ok(());
+    };
+    info!(peer_addr = %remote_addr, peer_id = %init.node_id, "encrypted handshake done, peer is connected");
+    run_session(
+        shared,
+        stream,
+        Some(init.node_id),
+        Some(remote_addr),
+        init.clipboard,
+        session_crypto,
+    )
+    .await
+}
 
-    if should_gate_peer_activation(&shared) && result.is_err() {
-        remove_pending_peer(&shared, &remote_addr).await;
-    }
-    result
+async fn record_connected_peer(
+    shared: &Shared,
+    node_id: &str,
+    device_name: &str,
+    addr: SocketAddr,
+) -> Result<()> {
+    let peer = DiscoveredPeer {
+        node_id: node_id.to_string(),
+        device_name: device_name.to_string(),
+        addr,
+        capabilities_bits: 0,
+    };
+    discovery::update_peer_cache(&mut *shared.state.lock().await, &peer)
 }
 
 async fn handle_list_peers(shared: Shared, mut stream: TcpStream) -> Result<()> {
@@ -661,7 +620,7 @@ async fn run_session(
     remote_node_id: Option<String>,
     remote_addr: Option<String>,
     remote_summary: Option<ClipboardSummary>,
-    session_crypto: Option<Arc<SessionCrypto>>,
+    session_crypto: Arc<SessionCrypto>,
 ) -> Result<()> {
     let remote_node_id = remote_node_id.unwrap_or_else(|| "unknown".to_string());
     let remote_addr = remote_addr.unwrap_or_else(|| "unknown".to_string());
@@ -730,7 +689,7 @@ async fn run_session(
                         let _ = write_shutdown_tx.send(true);
                         break;
                     }
-                    if let Err(err) = write_outbound_message(&mut writer, OutboundMessage::KeepAlive, writer_crypto.as_deref()).await {
+                    if let Err(err) = write_outbound_message(&mut writer, OutboundMessage::KeepAlive, Some(writer_crypto.as_ref())).await {
                         warn!(
                             peer = %writer_remote_node_id,
                             peer_addr = %writer_remote_addr,
@@ -745,7 +704,7 @@ async fn run_session(
                     let Some(message) = maybe_message else {
                         break;
                     };
-                    if let Err(err) = write_if_syncing(&writer_control, &mut writer, message, writer_crypto.as_deref()).await {
+                    if let Err(err) = write_if_syncing(&writer_control, &mut writer, message, Some(writer_crypto.as_ref())).await {
                         warn!(
                             peer = %writer_remote_node_id,
                             peer_addr = %writer_remote_addr,
@@ -784,11 +743,7 @@ async fn run_session(
                     let len = reader.read_u32().await? as usize;
                     let mut payload = vec![0; len];
                     reader.read_exact(&mut payload).await?;
-                    let payload = if let Some(crypto) = reader_crypto.as_deref() {
-                        crypto.decrypt(msg_type, &payload)?
-                    } else {
-                        payload
-                    };
+                    let payload = reader_crypto.decrypt(msg_type, &payload)?;
                     Ok::<_, anyhow::Error>((version, msg_type, payload))
                 } => {
                     let (version, msg_type, payload) = match read {
@@ -1096,7 +1051,11 @@ async fn build_ack(
         reason,
         selected_protocol_version: 1,
         capabilities_bits: local_capabilities_bits() as u32,
-        clipboard: shared.snapshot.lock().await.as_ref().map(|s| s.summary()),
+        clipboard: if accepted {
+            shared.snapshot.lock().await.as_ref().map(|s| s.summary())
+        } else {
+            None
+        },
         node_id: state.identity.node_id.to_string(),
         device_name: shared.config.device_name.clone(),
         public_key: state.identity.public_key.clone(),
@@ -1144,45 +1103,23 @@ async fn evaluate_incoming_peer(
     init: &Initiate,
     remote_addr: &str,
 ) -> Result<(bool, String)> {
-    match effective_encryption_mode(shared) {
-        EncryptionMode::Off => Ok((true, String::new())),
-        EncryptionMode::Enforce if shared.setup_mode => {
-            let mut state = shared.state.lock().await;
-            let is_new = state.trust_peer(&init.node_id, &init.public_key)?;
-            if is_new {
-                info!(
-                    peer = %init.node_id,
-                    peer_addr = %remote_addr,
-                    "trusted peer was enrolled during setup"
-                );
-            }
-            Ok((true, String::new()))
-        }
-        EncryptionMode::Enforce => {
-            let state = shared.state.lock().await;
-            if state.verify_peer(&init.node_id, &init.public_key) {
-                Ok((true, String::new()))
-            } else {
-                warn!(
-                    peer = %init.node_id,
-                    peer_addr = %remote_addr,
-                    "blocked untrusted peer in enforce mode"
-                );
-                Ok((
-                    false,
-                    "peer is not trusted; run encrypt setup first".to_string(),
-                ))
-            }
-        }
-    }
-}
-
-fn effective_encryption_mode(shared: &Shared) -> EncryptionMode {
-    shared.config.encryption.clone()
-}
-
-fn should_gate_peer_activation(shared: &Shared) -> bool {
-    matches!(effective_encryption_mode(shared), EncryptionMode::Enforce)
+    let accepted = shared
+        .trust
+        .authorize(
+            remote_addr.parse()?,
+            &init.node_id,
+            &init.device_name,
+            &init.public_key,
+        )
+        .await?;
+    Ok((
+        accepted,
+        if accepted {
+            String::new()
+        } else {
+            "user rejected this IP for the current process".to_string()
+        },
+    ))
 }
 
 async fn mark_pending_peer(shared: &Shared, key: &str) -> bool {
@@ -1194,20 +1131,13 @@ async fn remove_pending_peer(shared: &Shared, key: &str) {
     shared.pending_peers.lock().await.remove(key);
 }
 
-async fn activate_peer(shared: &Shared, pending_key: &str, active_key: &str) {
-    let mut pending = shared.pending_peers.lock().await;
-    pending.remove(pending_key);
-    if pending_key != active_key {
-        pending.remove(active_key);
-    }
-}
-
 fn verify_peer_handshake(
     node_id: &str,
     public_key: &str,
     ephemeral_public_key: &str,
     handshake_signature: &str,
 ) -> Result<()> {
+    uuid::Uuid::parse_str(node_id).map_err(|_| anyhow!("invalid peer device ID"))?;
     crypto::verify_handshake_signature(
         public_key,
         node_id,

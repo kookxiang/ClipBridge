@@ -1,55 +1,7 @@
-use std::{fmt, fs, path::PathBuf};
+use std::{fs, path::PathBuf};
 
 use anyhow::Result;
-use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EncryptionMode {
-    Off,
-    Enforce,
-}
-
-impl Serialize for EncryptionMode {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(match self {
-            Self::Off => "off",
-            Self::Enforce => "enforce",
-        })
-    }
-}
-
-impl<'de> Deserialize<'de> for EncryptionMode {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = String::deserialize(deserializer)?;
-        match value.as_str() {
-            "off" => Ok(Self::Off),
-            "enforce" | "setup" => Ok(Self::Enforce),
-            other => Err(D::Error::custom(format!("invalid encryption mode: {other}"))),
-        }
-    }
-}
-
-impl Default for EncryptionMode {
-    fn default() -> Self {
-        Self::Off
-    }
-}
-
-impl fmt::Display for EncryptionMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let value = match self {
-            Self::Off => "off",
-            Self::Enforce => "enforce",
-        };
-        f.write_str(value)
-    }
-}
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -59,8 +11,6 @@ pub struct AppConfig {
     pub clipboard_poll_interval_ms: u64,
     pub conflict_window_ms: u64,
     pub suppress_window_ms: u64,
-    #[serde(default)]
-    pub encryption: EncryptionMode,
 }
 
 pub const DEFAULT_MAX_CLIPBOARD_BYTES: usize = 128 * 1024 * 1024;
@@ -74,7 +24,6 @@ impl Default for AppConfig {
             clipboard_poll_interval_ms: 1000,
             conflict_window_ms: 3000,
             suppress_window_ms: 1000,
-            encryption: EncryptionMode::Off,
         }
     }
 }
@@ -213,4 +162,20 @@ fn resolved_device_name(configured: Option<&str>) -> String {
 
 pub fn local_capabilities_bits() -> u8 {
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_encryption_modes_are_ignored_and_no_longer_saved() {
+        let current = toml::to_string(&AppConfig::default()).unwrap();
+        for mode in ["off", "setup", "enforce"] {
+            let legacy = format!("{current}\nencryption = \"{mode}\"\n");
+            let config: AppConfig = toml::from_str(&legacy).unwrap();
+            assert!(!toml::to_string(&config).unwrap().contains("encryption"));
+            assert_eq!(config.listen_addr, "0.0.0.0:34873");
+        }
+    }
 }
