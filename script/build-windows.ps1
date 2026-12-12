@@ -1,4 +1,6 @@
-# Run in Developer PowerShell for VS 2022 with the Windows C++ workload.
+# Run in Developer PowerShell with the Windows C++ workload.
+param([switch]$Windows10)
+
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $out = Join-Path $root 'target\native\winui'
@@ -16,8 +18,19 @@ if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '3e03a726fac4bc09cb61d8f2
     throw 'Unexpected libsodium archive digest'
 }
 Expand-Archive -LiteralPath $archive -DestinationPath $out -Force
-& $msbuild "$root\Windows\ClipBridge.vcxproj" /m /p:Configuration=Release /p:Platform=x64 /t:Build
-if ($LASTEXITCODE -or !(Test-Path "$out\app\ClipBridge.exe")) { throw 'WinUI build failed' }
-Copy-Item "$root\LICENSE","$root\Windows\libsodium-LICENSE.txt" "$out\app"
-Compress-Archive -Path "$out\app\*" -DestinationPath "$out\ClipBridge-winui-x64.zip" -Force
-Write-Output "$out\ClipBridge-winui-x64.zip"
+$variant = if ($Windows10) { 'win10' } else { 'single' }
+$bin = "$out\$variant-build"
+$publish = "$out\$variant"
+$zip = if ($Windows10) { "$out\ClipBridge-winui-win10-x64.zip" } else { "$out\ClipBridge-winui-x64.zip" }
+& $msbuild "$root\Windows\ClipBridge.vcxproj" /m /p:Configuration=Release /p:Platform=x64 /t:Build `
+    "/p:OutDir=$bin\\" "/p:WindowsAppSdkBootstrapInitialize=$($Windows10.IsPresent)"
+if ($LASTEXITCODE -or !(Test-Path "$bin\ClipBridge.exe")) { throw 'WinUI build failed' }
+
+# Keep SDK copy-local files and debug symbols out of the release.
+$files = @('ClipBridge.exe')
+if ($Windows10) { $files += 'Microsoft.WindowsAppRuntime.Bootstrap.dll' }
+New-Item -ItemType Directory -Force -Path $publish | Out-Null
+foreach ($file in $files) { Copy-Item -LiteralPath "$bin\$file" -Destination $publish -Force }
+Compress-Archive -LiteralPath ($files | ForEach-Object { "$publish\$_" }) -DestinationPath $zip -Force
+Write-Output "$publish\ClipBridge.exe"
+Write-Output $zip

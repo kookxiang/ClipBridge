@@ -1,5 +1,14 @@
 #include "bridge.hpp"
 #include <commctrl.h>
+#include <dwmapi.h>
+#pragma comment(lib, "dwmapi.lib")
+#ifndef MICROSOFT_WINDOWSAPPSDK_AUTOINITIALIZE_BOOTSTRAP
+#include <appmodel.h>
+#include <WindowsAppSDK-VersionInfo.h>
+#pragma comment(lib, "onecoreuap.lib")
+#endif
+// WinUser.h defines GetCurrentTime as a macro that collides with XAML animation APIs.
+#undef GetCurrentTime
 #include <winrt/Windows.UI.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -82,6 +91,12 @@ struct App : x::ApplicationT<App, x::Markup::IXamlMetadataProvider> {
         presenter.IsMaximizable(false);
         presenter.IsMinimizable(false);
         presenter.SetBorderAndTitleBar(false, false);
+        // The presenter can leave a dialog frame around the acrylic client area.
+        auto style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style & ~(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU));
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        const COLORREF border = DWMWA_COLOR_NONE;
+        DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border, sizeof(border));
         appWindow.IsShownInSwitchers(false);
         window.SystemBackdrop(x::Media::DesktopAcrylicBackdrop{});
         check(SetWindowSubclass(hwnd, subclass, 1, reinterpret_cast<DWORD_PTR>(this)));
@@ -345,6 +360,7 @@ struct App : x::ApplicationT<App, x::Markup::IXamlMetadataProvider> {
             scroll = ui::ScrollViewer();
             scroll.HorizontalScrollMode(ui::ScrollMode::Disabled);
             scroll.HorizontalScrollBarVisibility(ui::ScrollBarVisibility::Disabled);
+            scroll.VerticalScrollBarVisibility(ui::ScrollBarVisibility::Auto);
             window.Content(scroll);
         }
         if (navigate && previous && winrt::Windows::UI::ViewManagement::UISettings().AnimationsEnabled()) {
@@ -446,9 +462,32 @@ struct App : x::ApplicationT<App, x::Markup::IXamlMetadataProvider> {
 };
 }
 
+#ifndef MICROSOFT_WINDOWSAPPSDK_AUTOINITIALIZE_BOOTSTRAP
+// Windows 11 keeps the framework in the package graph until this process exits.
+static HRESULT addAppRuntime() {
+    PWSTR id = nullptr;
+    auto result = TryCreatePackageDependency(nullptr, WINDOWSAPPSDK_RUNTIME_PACKAGE_FRAMEWORK_PACKAGEFAMILYNAME_W,
+        PACKAGE_VERSION{WINDOWSAPPSDK_RUNTIME_VERSION_UINT64}, PackageDependencyProcessorArchitectures_X64,
+        PackageDependencyLifetimeKind_Process, nullptr, CreatePackageDependencyOptions_None, &id);
+    if (FAILED(result)) return result;
+    PACKAGEDEPENDENCY_CONTEXT context{};
+    result = AddPackageDependency(id, PACKAGE_DEPENDENCY_RANK_DEFAULT, AddPackageDependencyOptions_None, &context, nullptr);
+    HeapFree(GetProcessHeap(), 0, id);
+    return result;
+}
+#endif
+
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     HANDLE guard = CreateMutexW(nullptr, FALSE, L"Local\\ClipBridge.Native");
     if (!guard || GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+#ifndef MICROSOFT_WINDOWSAPPSDK_AUTOINITIALIZE_BOOTSTRAP
+    if (auto hr = addAppRuntime(); FAILED(hr)) {
+        wchar_t message[256];
+        swprintf_s(message, L"无法加载 Windows App Runtime 1.8 (x64)，请安装或更新运行时。\n错误代码 0x%08X", unsigned(hr));
+        MessageBoxW(nullptr, message, L"ClipBridge", MB_ICONERROR);
+        return 1;
+    }
+#endif
     WSADATA data{};
     if (sodium_init() < 0 || WSAStartup(MAKEWORD(2, 2), &data) != 0) return 1;
     try {

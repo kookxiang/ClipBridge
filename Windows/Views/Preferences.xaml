@@ -12,7 +12,7 @@
     </Grid>
     <Grid>
         <TextBlock Text="登录时启动" VerticalAlignment="Center"/>
-        <ToggleSwitch x:Name="Login" HorizontalAlignment="Right" MinWidth="0" OnContent="" OffContent="" AutomationProperties.Name="登录时启动"/>
+        <ToggleSwitch x:Name="Login" HorizontalAlignment="Right" MinWidth="0" Width="40" OnContent="" OffContent="" AutomationProperties.Name="登录时启动"/>
     </Grid>
     <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}"/>
     <TextBlock Text="本机身份" FontWeight="SemiBold"/>

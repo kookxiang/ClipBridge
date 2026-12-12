@@ -1,6 +1,8 @@
 #include <windows.h>
 #include "resource.h"
 APP_ICON ICON "ClipBridge.ico"
+LICENSE_TEXT RCDATA "../LICENSE"
+LIBSODIUM_LICENSE_TEXT RCDATA "libsodium-LICENSE.txt"
 HOME RCDATA "Views/Home.xaml"
 ROW RCDATA "Views/Row.xaml"
 DETAIL RCDATA "Views/Detail.xaml"

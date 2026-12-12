@@ -11,7 +11,7 @@
             <TextBlock Text="ClipBridge" Style="{ThemeResource SubtitleTextBlockStyle}"/>
             <TextBlock x:Name="Status" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Style="{ThemeResource CaptionTextBlockStyle}"/>
         </StackPanel>
-        <ToggleSwitch x:Name="Sync" Grid.Column="2" MinWidth="0" OnContent="" OffContent="" AutomationProperties.Name="剪贴板同步"/>
+        <ToggleSwitch x:Name="Sync" Grid.Column="2" MinWidth="0" Width="40" OnContent="" OffContent="" AutomationProperties.Name="剪贴板同步"/>
     </Grid>
     <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}"/>
     <StackPanel x:Name="Devices" Spacing="4"/>

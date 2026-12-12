@@ -29,14 +29,18 @@ make mac-native-test     # 运行独立测试
 
 ### 构建与运行
 
-在 Windows x64 的 Visual Studio 2022 Developer PowerShell 中运行以下命令。需要 v143 C++ 桌面工具、Windows 11 SDK、NuGet CLI 和 MSBuild。脚本还原 Windows App SDK 1.8 相关包，校验 libsodium MSVC 压缩包后静态链接。应用使用非打包、框架依赖部署，目标电脑需安装 [Windows App Runtime 1.8 x64](https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads)。保留输出目录中的支持文件。
+在 Windows x64 的 Visual Studio Developer PowerShell 中运行以下命令。需要 Visual Studio 2022 或更高版本的默认 C++ 桌面工具集、Windows 11 SDK、NuGet CLI 和 MSBuild。脚本还原 Windows App SDK 1.8 相关包，校验 libsodium MSVC 压缩包后静态链接。两种构建都需要目标电脑安装或更新 [Windows App Runtime 1.8 x64](https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads)。
 
 ```powershell
 .\script\build-windows.ps1
-.\target\native\winui\app\ClipBridge.exe
+.\target\native\winui\single\ClipBridge.exe
 ```
 
-脚本生成 `target/native/winui/ClipBridge-winui-x64.zip`。原先通过 MinGW 生成的 `target/native/windows/ClipBridge.exe` 和 `target/native/ClipBridge-windows-x64.zip` 是旧的单设备 Win32 版本。
+默认生成 Windows 11 x64 单文件版，发布包 `target/native/winui/ClipBridge-winui-x64.zip` 仅含 `ClipBridge.exe`。程序通过系统包依赖 API 加载已安装的运行时。项目和 libsodium 的许可证已嵌入 EXE 资源。
+
+如需兼容 Windows 10，运行 `.\script\build-windows.ps1 -Windows10`。解压 `target/native/winui/ClipBridge-winui-win10-x64.zip` 时，请将 `Microsoft.WindowsAppRuntime.Bootstrap.dll` 与 EXE 放在同一目录。
+
+原先通过 MinGW 生成的 `target/native/windows/ClipBridge.exe` 和 `target/native/ClipBridge-windows-x64.zip` 是旧的单设备 Win32 版本。
 
 ### 配对和设备管理
 
