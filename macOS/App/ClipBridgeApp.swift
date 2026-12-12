@@ -69,9 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
             return
         }
         let view = QuickPanel(bridge: bridge, open: { [weak self] in self?.show($0) })
-        popover.contentViewController = NSHostingController(rootView: view)
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        popover.contentViewController?.view.window?.makeKey()
+        view.present(in: popover, from: button)
     }
 
     func popoverDidClose(_ notification: Notification) {
