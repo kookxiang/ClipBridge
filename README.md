@@ -63,6 +63,36 @@ make win-native-check  # MinGW-w64 交叉链接 Windows 后端和 XAML 资源
 
 测试使用本机回环 TCP 和合成数据，不读写系统剪贴板。交叉链接检查不编译 `Windows/app.cpp`，产生的 DLL 仅用于验证链接。完整构建和托盘、局域网自动发现、多机同步、登录启动验证需要 Windows。
 
+## 原生客户端 CI 与发布
+
+[Native CI](.github/workflows/native.yml) 在面向 `master` 的 PR、推送到 `master`、手动触发和推送 `vX.Y.Z` 版本标签时运行。Windows 11 单文件版和 Windows 10 兼容版各自使用干净的 Windows 构建机。macOS 构建机会运行原生测试和 Swift/C++ 互通测试，检查通用包同时包含 arm64 和 x86_64。普通 CI 产物保留 7 天，`macos-adhoc` 仅供测试。
+
+在仓库的 **Settings → Secrets and variables → Actions** 添加以下四个 Repository secrets。签名身份和 Team ID 已写在工作流中，更换团队或证书名称时需要同步更新。私密材料只交给 GitHub，切勿提交到仓库。
+
+| Secret | 内容 |
+| --- | --- |
+| `APPLE_DEVELOPER_CERTIFICATE_P12_BASE64` | 从钥匙串「我的证书」导出的 Developer ID Application 签名身份的加密 .p12 文件，使用 Base64 编码 |
+| `APPLE_DEVELOPER_CERTIFICATE_PASSWORD` | 导出该 .p12 时设置的密码 |
+| `APPLE_DEVELOPER_APP_USERNAME` | 拥有该团队公证权限的 Apple 账户登录邮箱 |
+| `APPLE_DEVELOPER_APP_PASSWORD` | 在 [Apple 账户](https://account.apple.com/) 的「登录与安全性」中为 ClipBridge 生成的 App 专用密码 |
+
+可以复用已有的 [Developer ID Application 证书](https://developer.apple.com/help/account/certificates/create-developer-id-certificates/)。为避免签名材料进入同步剪贴板，在证书所在的 Mac 上用 [GitHub CLI](https://cli.github.com/manual/gh_secret_set) 直接写入仓库。以下命令从文件读取证书，另外三个值通过交互提示输入。
+
+```sh
+base64 -i "/path/to/DeveloperID.p12" | gh secret set APPLE_DEVELOPER_CERTIFICATE_P12_BASE64 --repo kookxiang/ClipBridge
+gh secret set APPLE_DEVELOPER_CERTIFICATE_PASSWORD --repo kookxiang/ClipBridge
+gh secret set APPLE_DEVELOPER_APP_USERNAME --repo kookxiang/ClipBridge
+gh secret set APPLE_DEVELOPER_APP_PASSWORD --repo kookxiang/ClipBridge
+```
+
+首次配置后，在 **Actions → Native CI → Run workflow** 选择 `master`，勾选 `notarize`。两端构建和测试通过后，独立的 macOS 任务会使用 Developer ID 签名、向 Apple 提交公证、装订票据并验证最终 ZIP。下载 `release-macos` 可验证分发包。手动运行不会发布 Release。
+
+发布任务使用 GitHub 自动提供的 `GITHUB_TOKEN`。两端构建、测试和公证都通过后，附加 `ClipBridge.exe`、`ClipBridge-Windows10-x64.zip`、`ClipBridge-macOS-universal.zip` 和 `SHA256SUMS.txt`。
+
+- 推送到 `master` 时，只有仍处于分支顶端的提交会移动 `ci` 标签并更新 [ci 预发布版](https://github.com/kookxiang/ClipBridge/releases/tag/ci)。同名附件会被替换。此标签和预发布版需要允许更新。
+- 推送新的 `vX.Y.Z` 标签（例如 `v0.1.0`）时，数字部分会写入 macOS 应用版本号。工作流创建 Release 草稿，审核后再手动发布。重跑时可以更新草稿附件，已公开的版本不会被覆盖。
+- PR 只构建和测试，不访问 Apple 凭据。签名、公证或装订失败时，不发布任何平台的新包。
+
 ## Rust 版功能
 
 以下命令和数据目录适用于原有 Rust 客户端。原生版未提供 Rust CLI 的本地管理接口。

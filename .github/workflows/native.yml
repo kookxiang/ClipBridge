@@ -1,0 +1,188 @@
+name: Native CI
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      notarize:
+        description: Sign and notarize the macOS test package (master only, no release)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows ${{ matrix.version }} x64
+    runs-on: windows-2025
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [11, 10]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3
+        with:
+          msbuild-architecture: x64
+      - uses: NuGet/setup-nuget@fd55a6f3b34392fa83fde1454582407d8c714123 # v4.0
+      - name: Build and check release files
+        shell: pwsh
+        run: |
+          $win10 = ${{ matrix.version }} -eq 10
+          ./script/build-windows.ps1 -Windows10:$win10
+          $out = 'target/native/winui'
+          New-Item -Type Directory -Path dist | Out-Null
+          if ($win10) {
+            $archive = "$out/ClipBridge-winui-win10-x64.zip"
+            $zip = [System.IO.Compression.ZipFile]::OpenRead($archive)
+            try {
+              $expected = @('ClipBridge.exe', 'Microsoft.WindowsAppRuntime.Bootstrap.dll')
+              if (Compare-Object $expected $zip.Entries.FullName) { throw 'Invalid Windows 10 package' }
+            } finally {
+              $zip.Dispose()
+            }
+            Copy-Item $archive dist/ClipBridge-Windows10-x64.zip
+          } else {
+            Copy-Item "$out/single/ClipBridge.exe" dist/ClipBridge.exe
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows-${{ matrix.version }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  macos:
+    name: macOS universal and protocol tests
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test macOS and Swift/C++ interoperability
+        run: |
+          make mac-native-test
+          make win-native-test
+      - name: Archive Intel and Apple Silicon app
+        run: |
+          version=""
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected vX.Y.Z"; exit 1; }
+            version="${GITHUB_REF_NAME#v}"
+          fi
+          ./script/package-native-macos.sh "$version"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-adhoc
+          path: target/native/ClipBridge-macOS-universal.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  notarize:
+    name: Sign and notarize macOS
+    needs: [macos, windows]
+    if: >-
+      (github.event_name == 'push' && !github.event.deleted) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.notarize)
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-adhoc
+          path: unsigned
+      - name: Import Developer ID into a temporary keychain
+        uses: apple-actions/import-codesign-certs@5142e029c445c10ffc7149d172e540235a065466 # v7.0.0
+        with:
+          p12-file-base64: ${{ secrets.APPLE_DEVELOPER_CERTIFICATE_P12_BASE64 }}
+          p12-password: ${{ secrets.APPLE_DEVELOPER_CERTIFICATE_PASSWORD }}
+      - name: Submit to Apple, staple and verify the final ZIP
+        env:
+          APPLE_SIGNING_IDENTITY: 'Developer ID Application: Xiang Liu (84GS944T65)'
+          APPLE_TEAM_ID: 84GS944T65
+          APPLE_DEVELOPER_APP_USERNAME: ${{ secrets.APPLE_DEVELOPER_APP_USERNAME }}
+          APPLE_DEVELOPER_APP_PASSWORD: ${{ secrets.APPLE_DEVELOPER_APP_PASSWORD }}
+        run: ./script/notarize-macos.sh unsigned/ClipBridge-macOS-universal.zip dist/ClipBridge-macOS-universal.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-macos
+          path: dist/ClipBridge-macOS-universal.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    needs: [notarize, windows]
+    if: github.event_name == 'push' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Refresh ci prerelease or prepare a version draft
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          assets=(ClipBridge.exe ClipBridge-Windows10-x64.zip ClipBridge-macOS-universal.zip)
+          for file in "${assets[@]}"; do test -s "$file"; done
+          sha256sum "${assets[@]}" > SHA256SUMS.txt
+          assets+=(SHA256SUMS.txt)
+          notes="Windows x64 requires [Windows App Runtime 1.8](https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads). Use ClipBridge.exe on Windows 11 or the compatibility ZIP on Windows 10. The notarized macOS 14+ ZIP supports Intel and Apple Silicon."
+
+          if [[ "$GITHUB_REF" == refs/heads/master ]]; then
+            # An older build may finish notarizing after a newer push.
+            head="$(gh api "repos/$GH_REPO/git/ref/heads/master" --jq .object.sha)"
+            if [[ "$head" != "$GITHUB_SHA" ]]; then
+              echo "Skipping a superseded master build."
+              exit 0
+            fi
+            if gh api "repos/$GH_REPO/git/ref/tags/ci" --silent 2>/dev/null; then
+              gh api --method PATCH "repos/$GH_REPO/git/refs/tags/ci" -f sha="$GITHUB_SHA" -F force=true --silent
+            else
+              gh api --method POST "repos/$GH_REPO/git/refs" -f ref=refs/tags/ci -f sha="$GITHUB_SHA" --silent
+            fi
+            title="ClipBridge CI #$GITHUB_RUN_NUMBER"
+            notes="Built from master at $GITHUB_SHA. $notes"
+            if gh release view ci >/dev/null 2>&1; then
+              gh release upload ci "${assets[@]}" --clobber
+              gh release edit ci --verify-tag --target "$GITHUB_SHA" --title "$title" --notes "$notes" \
+                --prerelease --draft=false --latest=false
+            else
+              gh release create ci --verify-tag --target "$GITHUB_SHA" --title "$title" --notes "$notes" \
+                --prerelease --latest=false "${assets[@]}"
+            fi
+          elif [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tag="$GITHUB_REF_NAME"
+            target="$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)"
+            [[ "$target" == "$GITHUB_SHA" ]] || { echo "Tag moved since the build"; exit 1; }
+            if draft="$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null)"; then
+              [[ "$draft" == true ]] || { echo "Refusing to modify a published version"; exit 1; }
+              gh release upload "$tag" "${assets[@]}" --clobber
+            else
+              gh release create "$tag" --verify-tag --draft --title "ClipBridge $tag" \
+                --generate-notes --notes "$notes" "${assets[@]}"
+            fi
+          fi
