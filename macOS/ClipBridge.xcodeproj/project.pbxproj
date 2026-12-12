@@ -136,7 +136,7 @@
 			name = Debug;
 			buildSettings = {
 				PRODUCT_NAME = "$(TARGET_NAME)";
-				PRODUCT_BUNDLE_IDENTIFIER = dev.kookxiang.clipbridge.native;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.kookxiang.clipbridge.native.local;
 				CURRENT_PROJECT_VERSION = 1;
 				MARKETING_VERSION = 0.1.0;
 				INFOPLIST_FILE = Info.plist;
@@ -148,7 +148,7 @@
 			name = Release;
 			buildSettings = {
 				PRODUCT_NAME = "$(TARGET_NAME)";
-				PRODUCT_BUNDLE_IDENTIFIER = dev.kookxiang.clipbridge.native;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.kookxiang.clipbridge.native.local;
 				CURRENT_PROJECT_VERSION = 1;
 				MARKETING_VERSION = 0.1.0;
 				INFOPLIST_FILE = Info.plist;

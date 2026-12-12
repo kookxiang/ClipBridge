@@ -15,7 +15,15 @@ enum ClipBridgeApp {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
-    private let bridge = Bridge(defaults: .standard, board: SystemBoard(),
+    // Local builds use a separate login item, but keep the node ID and preferences
+    // that go with the existing device store.
+    private static var bridgeDefaults: UserDefaults {
+        let identifier = "dev.kookxiang.clipbridge.native"
+        guard Bundle.main.bundleIdentifier == identifier + ".local" else { return .standard }
+        return UserDefaults(suiteName: identifier) ?? .standard
+    }
+
+    private let bridge = Bridge(defaults: AppDelegate.bridgeDefaults, board: SystemBoard(),
         url: URL.applicationSupportDirectory.appending(path: "ClipBridge Native/devices.json"))
     private var item: NSStatusItem!
     private let popover = NSPopover()

@@ -4,6 +4,20 @@ import XCTest
 
 final class DevicePopoverTests: XCTestCase {
     @MainActor
+    func testLoginItemErrorGuidesRecoveryOnlyForPermissionFailures() {
+        let denied = NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))
+        let message = Preferences.loginErrorMessage(denied, enabling: true)
+        XCTAssertTrue(message.contains("移除旧项"))
+        XCTAssertTrue(message.contains("应用程序"))
+        let unrelated = NSError(domain: "Test", code: Int(EPERM),
+                                userInfo: [NSLocalizedDescriptionKey: "测试错误"])
+        let details = Preferences.loginErrorMessage(unrelated, enabling: false)
+        XCTAssertTrue(details.contains("关闭"))
+        XCTAssertTrue(details.contains("测试错误"))
+        XCTAssertFalse(details.contains("移除旧项"))
+    }
+
+    @MainActor
     func testRelativeClipboardTimeUsesOneWholeUnit() {
         for (age, label) in [(-1, "刚刚"), (0, "刚刚"), (59, "刚刚"), (60, "1 分钟前"),
                              (3599, "59 分钟前"), (3600, "1 小时前"), (9234, "2 小时前"),
