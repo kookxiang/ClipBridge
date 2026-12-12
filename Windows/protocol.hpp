@@ -51,10 +51,10 @@ struct Header {
     Type type;
     size_t size;
 
-    static Header parse(string_view data, bool pairing) {
+    static Header parse(string_view data, bool pairing, bool incoming = false) {
         check(data.size() == 6 && data[0] == 1);
         auto type = Type(Byte(data[1]));
-        check(pairing ? type == reply : (type == offer || type == fetch || type == content || type == heartbeat));
+        check(pairing ? type == (incoming ? hello : reply) : (type == offer || type == fetch || type == content || type == heartbeat));
         size_t size = 0;
         for (char c : data.substr(2)) size = (size << 8) | Byte(c);
         check(size >= (pairing ? 1u : 16u) && size <= (type == content ? limit + 1024 : 16384));
@@ -149,7 +149,7 @@ inline string signedData(const string& id, string_view key, string_view exchange
     return s;
 }
 
-// Windows initiates the TCP connection. CryptoKit's nonce is four zero
+// CryptoKit uses four zero
 // bytes followed by a big-endian, per-direction frame number.
 class Channel {
     struct Cipher {
@@ -165,8 +165,9 @@ class Channel {
     Secret<32> ephemeral;
     Public exchange;
     bool ready = false;
+    bool incoming;
 public:
-    Channel() {
+    explicit Channel(bool responder = false) : incoming(responder) {
         randombytes_buf(ephemeral.data.data(), 32);
         check(crypto_scalarmult_base(exchange.data(), ephemeral.data.data()) == 0);
     }
@@ -176,27 +177,31 @@ public:
         std::array<Byte, 64> sig;
         check(crypto_sign_detached(sig.data(), nullptr, bytes(body), body.size(), self.signing.data.data()) == 0);
         Message m;
-        m.add(1, self.id); m.add(2, name); m.add(3, 1);
-        m.add(6, key); m.add(7, pub); m.add(8, hex(sig));
-        return Header::encode(hello, m.data.size()) + m.data;
+        if (incoming) m.add(1, 1);
+        m.add(incoming ? 6 : 1, self.id); m.add(incoming ? 7 : 2, name); m.add(3, 1);
+        int index = incoming ? 8 : 6;
+        m.add(index, key); m.add(index + 1, pub); m.add(index + 2, hex(sig));
+        return Header::encode(incoming ? reply : hello, m.data.size()) + m.data;
     }
     Peer accept(const Fields& m, const string& localId) {
-        check(!ready && m.number[1] == 1, "对方拒绝了配对");
-        check(m.number[3] == 1 && validId(m.value[6]) && m.value[6] != localId, "设备 ID 或协议版本不正确");
-        Peer peer{string(m.value[6]), string(m.value[7]), unhex<32>(m.value[8])};
-        auto body = signedData(peer.id, m.value[8], m.value[9]);
-        auto sig = unhex<64>(m.value[10]);
+        check(!ready && (incoming || m.number[1] == 1), "对方拒绝了配对");
+        auto id = m.value[incoming ? 1 : 6];
+        int index = incoming ? 6 : 8;
+        check(m.number[3] == 1 && validId(id) && id != localId, "设备 ID 或协议版本不正确");
+        Peer peer{string(id), string(m.value[incoming ? 2 : 7]), unhex<32>(m.value[index])};
+        auto body = signedData(peer.id, m.value[index], m.value[index + 1]);
+        auto sig = unhex<64>(m.value[index + 2]);
         check(crypto_sign_verify_detached(sig.data(), bytes(body), body.size(), peer.key.data()) == 0,
               "对方设备签名验证失败");
         Secret<32> shared, prk;
-        check(crypto_scalarmult(shared.data.data(), ephemeral.data.data(), unhex<32>(m.value[9]).data()) == 0);
+        check(crypto_scalarmult(shared.data.data(), ephemeral.data.data(), unhex<32>(m.value[index + 1]).data()) == 0);
         sodium_memzero(ephemeral.data.data(), 32);
         check(crypto_kdf_hkdf_sha256_extract(prk.data.data(), nullptr, 0, shared.data.data(), 32) == 0);
         auto derive = [&](Cipher& cipher, string_view info) {
             check(crypto_kdf_hkdf_sha256_expand(cipher.key.data.data(), 32, info.data(), info.size(), prk.data.data()) == 0);
         };
-        derive(tx, "clipbridge-session-initiator");
-        derive(rx, "clipbridge-session-responder");
+        derive(incoming ? rx : tx, "clipbridge-session-initiator");
+        derive(incoming ? tx : rx, "clipbridge-session-responder");
         ready = true;
         return peer;
     }

@@ -1,24 +1,10 @@
-#pragma code_page(65001)
 #include <windows.h>
 #include "resource.h"
 APP_ICON ICON "ClipBridge.ico"
-1 RT_MANIFEST "app.manifest"
-
-PANEL DIALOGEX 0, 0, 290, 222
-STYLE DS_SETFONT | DS_FIXEDSYS | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
-EXSTYLE WS_EX_TOOLWINDOW
-CAPTION "ClipBridge"
-FONT 9, "Microsoft YaHei UI"
-BEGIN
-    ICON APP_ICON, -1, 12, 11, 22, 22
-    LTEXT "ClipBridge", -1, 43, 10, 232, 11
-    LTEXT "等待连接", STATUS, 43, 22, 233, 24, SS_NOPREFIX
-    LTEXT "Mac 主机名或 IP 地址", -1, 12, 49, 266, 12
-    EDITTEXT ADDRESS, 12, 63, 200, 16, ES_AUTOHSCROLL
-    DEFPUSHBUTTON "连接", ACTION, 218, 62, 60, 18
-    LTEXT "", REMOTE, 12, 88, 266, 23, SS_NOPREFIX
-    PUSHBUTTON "暂停同步", PAUSE_SYNC, 12, 114, 68, 18
-    PUSHBUTTON "移除配对…", FORGET, 86, 114, 68, 18
-    GROUPBOX "本机身份 · 在 Mac 上核对", -1, 12, 141, 266, 68
-    LTEXT "", IDENTITY, 21, 156, 248, 48, SS_NOPREFIX
-END
+HOME RCDATA "Views/Home.xaml"
+ROW RCDATA "Views/Row.xaml"
+DETAIL RCDATA "Views/Detail.xaml"
+ADD_DEVICE RCDATA "Views/Add.xaml"
+PREFERENCES RCDATA "Views/Preferences.xaml"
+PAIRING RCDATA "Views/Pairing.xaml"
+SETUP RCDATA "Views/Setup.xaml"

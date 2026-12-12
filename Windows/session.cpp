@@ -11,6 +11,11 @@ struct Socket {
     ~Socket() { if (fd != INVALID_SOCKET) closesocket(fd); }
 
     void connectTo(Session& s) {
+        if (s.incoming) {
+            fd = std::exchange(s.accepted, INVALID_SOCKET);
+            check(WSAEventSelect(fd, event.handle, FD_CLOSE | FD_READ | FD_WRITE) == 0);
+            return;
+        }
         string host = s.target, port = "34873";
         auto sep = host.rfind(':');
         if (host.starts_with("[")) {
@@ -69,6 +74,7 @@ class Connection {
     unsigned generation = 0;
     std::deque<std::pair<Type, Message>> pending;
     string output, input = string(6, 0);
+    bool sendingContent = false;
     size_t sent = 0, received = 0;
     std::optional<Header> header;
     Clock::time_point sendUntil, receiveUntil, nextBeat, idleUntil;
@@ -83,7 +89,9 @@ class Connection {
         boardReady = false;
         if (s.paused || s.cancelled) return;
         try {
-            sync.changed(snapshot(s.owner, revision, s.lastCopy.load()));
+            sync.local = s.snapshots.read(GetClipboardSequenceNumber(), revision, [&] {
+                return snapshot(s.owner, revision, s.lastCopy.load());
+            });
             boardReady = true;
             s.warn(false);
         } catch (const std::runtime_error&) {
@@ -92,18 +100,22 @@ class Connection {
             s.warn(true);
             return;
         }
-        if (!sync.publish(Fields(summary)) || revision != GetClipboardSequenceNumber()) return;
+        if (s.paused || s.cancelled || generation != s.generation || !sync.publish(Fields(summary)) || revision != GetClipboardSequenceNumber()) return;
         auto& clip = *sync.local;
         enqueue(clip.width ? offer : content, clip.message(!clip.width));
     }
     void authorize(const Fields& replyFields) {
-        s.candidate = channel.accept(replyFields, s.profile.self.id);
+        s.candidate = channel.accept(replyFields, s.self.id);
         s.candidateReady = true;
-        check(PostMessageW(s.owner, authenticate, 0, 0));
+        check(PostMessageW(s.owner, authenticate, s.ticket, 0));
         check(WaitForSingleObject(s.answered.handle, 115000) == WAIT_OBJECT_0, "配对确认超时");
         check(s.approved && !s.cancelled, "配对已取消");
+        if (s.incoming) {
+            output = channel.start(s.self, s.name);
+            sendUntil = Clock::now() + 10s;
+        }
         s.online = true;
-        PostMessageW(s.owner, refresh, 0, 0);
+        s.notify(refresh);
         nextBeat = Clock::now() + 300s;
         idleUntil = Clock::now() + 900s;
         generation = s.generation;
@@ -126,7 +138,7 @@ class Connection {
                      [this](const Clip& clip) {
                          try {
                              bool applied = paste(s, generation, revision, clip);
-                             if (applied) s.warn(false);
+                             if (applied) { s.warn(false); s.notify(activity); }
                              return applied;
                          } catch (const std::runtime_error&) {
                              sync.requested.clear();
@@ -143,7 +155,7 @@ class Connection {
         received += n;
         if (received == input.size()) {
             if (!header) {
-                header = Header::parse(input, !s.online);
+                header = Header::parse(input, !s.online, s.incoming);
                 input.resize(header->size);
             } else {
                 process();
@@ -159,6 +171,7 @@ class Connection {
         if (output.empty()) {
             if (pending.empty()) return false;
             auto& [type, message] = pending.front();
+            sendingContent = type == content;
             auto data = channel.seal(type, std::move(message));
             data.insert(0, Header::encode(type, data.size()));
             output = std::move(data);
@@ -170,6 +183,8 @@ class Connection {
         check(n > 0, "发送失败，设备已断开");
         sent += n;
         if (sent == output.size()) {
+            if (sendingContent) s.notify(activity);
+            sendingContent = false;
             output = string{};
             sent = 0;
             sendUntil = Clock::time_point::max();
@@ -177,12 +192,12 @@ class Connection {
         return true;
     }
 public:
-    explicit Connection(Session& session) : s(session) {}
+    explicit Connection(Session& session) : s(session), channel(session.incoming) {}
     void run() {
         socket.connectTo(s);
-        output = channel.start(s.profile.self, s.profile.name);
-        sendUntil = Clock::now() + 10s;
-        receiveUntil = Clock::now() + 120s;
+        if (!s.incoming) output = channel.start(s.self, s.name);
+        sendUntil = s.incoming ? Clock::time_point::max() : Clock::now() + 10s;
+        receiveUntil = Clock::now() + (s.incoming ? 10s : 120s);
         nextBeat = idleUntil = Clock::time_point::max();
         bool boardChanged = false;
         while (!s.cancelled) {
@@ -199,7 +214,13 @@ public:
                 if (version == generation && boardReady && GetClipboardOwner() == s.owner) {
                     // Some formats are synthesized on CloseClipboard, after
                     // paste() recorded the original revision.
-                    revision = current;
+                    if (revision != current) {
+                        // Another session may own this write. Invalidate any stale
+                        // fetch without relaying a remote clipboard to other peers.
+                        sync.changed({});
+                        std::erase_if(pending, [](const auto& m) { return m.first != heartbeat; });
+                        revision = current;
+                    }
                 } else if (version != generation || !boardReady || revision != current) {
                     generation = version;
                     readBoard();
@@ -230,6 +251,7 @@ void Session::run() {
         failure = wide(error.what());
     }
     if (SUCCEEDED(hr)) CoUninitialize();
-    PostMessageW(owner, finished, 0, 0);
+    done = true;
+    notify(finished);
 }
 }

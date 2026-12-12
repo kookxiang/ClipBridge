@@ -8,6 +8,8 @@
 #include <atomic>
 #include <memory>
 #include "clip.hpp"
+#include "peers.hpp"
+#include <thread>
 
 namespace cb {
 using std::wstring;
@@ -39,30 +41,54 @@ struct Event {
 struct Profile {
     Identity self;
     string name;
-    std::optional<Peer> trusted;
-    string address;
-    void load(HWND owner);
-    void remember(const Peer& peer, const string& target);
-    void forget();
+    Devices devices;
+    SnapshotCache snapshots;
+    bool paused = false;
+    bool load(bool create);
+    void save(Devices next);
+    void rename(const string& next);
+    void pause(bool next);
+    static bool atLogin();
+    static void atLogin(bool enabled);
 };
 
-constexpr UINT refresh = WM_APP + 2, authenticate = WM_APP + 3, finished = WM_APP + 4;
+constexpr UINT refresh = WM_APP + 2, authenticate = WM_APP + 3, finished = WM_APP + 4,
+               acceptPeer = WM_APP + 5, discoveryChanged = WM_APP + 6, activity = WM_APP + 7;
 struct Session {
     HWND owner;
-    Profile& profile;
-    string target;
+    const Identity& self;
+    SnapshotCache& snapshots;
+    const string name, target;
+    const unsigned ticket;
+    const bool manual, incoming;
+    SOCKET accepted;
+    // UI-thread ownership only. The worker publishes candidate via candidateReady.
+    string peerID;
+    bool pending = false;
+    std::thread worker;
     Event changed, answered;
     std::atomic<bool> cancelled{false}, paused{false}, approved{false};
-    std::atomic<bool> online{false}, candidateReady{false}, clipboardError{false};
+    std::atomic<bool> online{false}, candidateReady{false}, clipboardError{false}, done{false};
     std::atomic<ULONGLONG>& lastCopy;
     std::atomic<unsigned> generation{0};
     Peer candidate;
     wstring failure;
-    Session(HWND window, Profile& saved, string address, std::atomic<ULONGLONG>& when)
-        : owner(window), profile(saved), target(std::move(address)), lastCopy(when) {}
+    Session(HWND window, Profile& saved, string address, std::atomic<ULONGLONG>& when,
+            unsigned token, bool initiated, SOCKET socket, string expected)
+        : owner(window), self(saved.self), snapshots(saved.snapshots), name(saved.name), target(std::move(address)),
+          ticket(token), manual(initiated), incoming(socket != INVALID_SOCKET), accepted(socket),
+          peerID(std::move(expected)), lastCopy(when) {}
+    ~Session() {
+        if (worker.joinable()) { stop(); worker.join(); }
+        if (accepted != INVALID_SOCKET) closesocket(accepted);
+    }
+    void pause(bool value) {
+        if (paused.exchange(value) != value) { ++generation; changed.signal(); }
+    }
+    void notify(UINT event) { PostMessageW(owner, event, ticket, 0); }
     void run();
     void warn(bool failed) {
-        if (clipboardError.exchange(failed) != failed) PostMessageW(owner, refresh, 0, 0);
+        if (clipboardError.exchange(failed) != failed) notify(refresh);
     }
     void stop() { cancelled = true; changed.signal(); answered.signal(); }
 };

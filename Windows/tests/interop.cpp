@@ -1,4 +1,5 @@
 #include "../clip.hpp"
+#include "../peers.hpp"
 #include <cassert>
 #include <iostream>
 #include <arpa/inet.h>
@@ -19,6 +20,21 @@ static string readBytes(size_t size) {
 }
 
 static void checkClipboardChanges(const Clip& image) {
+    SnapshotCache cache;
+    uint32_t revision = 0;
+    int reads = 0;
+    auto read = [&]() -> std::optional<Clip> { ++reads; revision = 1; return image; };
+    auto first = cache.read(1, revision, read);
+    auto second = cache.read(1, revision, read);
+    assert(first == second && reads == 1);
+    std::weak_ptr<const Clip> weak = first;
+    first.reset();
+    second.reset();
+    assert(weak.expired());
+    auto third = cache.read(1, revision, read);
+    auto fourth = cache.read(2, revision, read);
+    assert(third != fourth && reads == 3);
+
     Sync sync;
     auto summary = image.message(false);
     auto payload = image.message(true);
@@ -45,7 +61,39 @@ static void checkClipboardChanges(const Clip& image) {
     assert(requests == 1);
 }
 
+static void testDevices() {
+    Peer a{"10000000-0000-0000-0000-000000000001", "一号", {}};
+    Peer b{"20000000-0000-0000-0000-000000000002", "二号", {}};
+    b.key[1] = 2;
+    Message old;
+    old.add(1, a.id); old.add(2, a.name); old.add(3, hex(a.key)); old.add(4, "mac.local");
+    auto devices = decodeDevices({}, old.data);
+    assert(devices.size() == 1 && devices.at(a.id).address == "mac.local");
+    devices.at(a.id).syncing = false;
+    devices.emplace(b.id, Device{b, "192.0.2.5", false, true});
+    auto saved = encodeDevices(devices);
+    devices = decodeDevices(saved);
+    assert(devices.size() == 2 && !devices.at(a.id).syncing && devices.at(a.id).automatic);
+    assert(devices.at(b.id).syncing && !devices.at(b.id).automatic && devices.at(b.id).peer.matches(b));
+    Policy policy;
+    assert(policy.shouldDial(devices.at(a.id)) && !policy.shouldDial(devices.at(b.id)));
+    policy.disconnected.insert(a.id);
+    assert(!policy.shouldDial(devices.at(a.id)) && !policy.permits(a.id, "ip", true, false));
+    assert(policy.permits(b.id, "ip", true, false) && policy.permits(a.id, "ip", true, true));
+    policy.rejectedHosts.insert("ip");
+    assert(!policy.permits(b.id, "ip", false, false) && policy.permits(b.id, "ip", true, false));
+    assert(Policy::replaceDial(b.id, a.id, true, false, false));
+    assert(!Policy::replaceDial(a.id, b.id, true, false, false));
+    assert(!Policy::replaceDial(b.id, a.id, true, false, true));
+    devices.erase(a.id);
+    assert(decodeDevices(encodeDevices(devices), old.data).size() == 1);
+    assert(decodeDevices(encodeDevices({}), old.data).empty());
+    rejects([&] { decodeDevices(saved.substr(0, saved.size() - 1)); });
+    rejects([&] { decodeDevices(saved + saved.substr(4)); });
+}
+
 int main(int argc, char** argv) {
+    testDevices();
     assert(argc == 2);
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     sockaddr_in target{};
@@ -119,4 +167,20 @@ int main(int argc, char** argv) {
     assert(sync.local && sync.local->data == string(1 << 20, 'A'));
     receive(heartbeat);
     send(heartbeat, {});
+
+    // A second independent session, with Swift initiating this handshake.
+    Channel responder(true);
+    auto helloPacket = readBytes(Header::parse(readBytes(6), true, true).size);
+    auto sender = responder.accept(Fields(helloPacket), self.id);
+    assert(sender.id != peer.id);
+    std::cout << responder.start(self, "Windows 测试") << std::flush;
+    auto header = Header::parse(readBytes(6), false);
+    auto body = readBytes(header.size);
+    rejects([&] { auto other = body; channel.open(header.type, other); });
+    responder.open(header.type, body);
+    assert(Clip::decode(Fields(body)).data == "第二台 Mac");
+    // Keep the first channel alive while the second has a different nonce sequence.
+    send(heartbeat, {});
+    auto replyData = responder.seal(content, Clip("入站双向同步").message(true));
+    std::cout << Header::encode(content, replyData.size()) << replyData << std::flush;
 }

@@ -10,7 +10,7 @@ string read(const wchar_t* name) {
     DWORD size = 0;
     auto status = RegGetValueW(HKEY_CURRENT_USER, path, name, RRF_RT_REG_BINARY, nullptr, nullptr, &size);
     if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) return {};
-    check(status == ERROR_SUCCESS && size && size < 16384, "无法读取本机配置");
+    check(status == ERROR_SUCCESS && size && size <= 1024 * 1024, "无法读取本机配置");
     string data(size, 0);
     check(RegGetValueW(HKEY_CURRENT_USER, path, name, RRF_RT_REG_BINARY, nullptr, data.data(), &size) == ERROR_SUCCESS
           && size == data.size(), "读取配置失败");
@@ -32,24 +32,19 @@ struct Protected {
 };
 }
 
-void Profile::load(HWND owner) {
+bool Profile::load(bool create) {
     wchar_t host[MAX_COMPUTERNAME_LENGTH + 1];
     DWORD size = MAX_COMPUTERNAME_LENGTH + 1;
     name = GetComputerNameW(host, &size) ? utf8(host) : "Windows";
     auto saved = read(L"Identity");
-    auto known = read(L"Peer");
-    if (!known.empty()) {
-        Fields fields(known);
-        check(validId(fields.value[1]) && !fields.value[4].empty() && fields.value[4].size() <= 1024,
-              "配对记录已损坏");
-        trusted = Peer{string(fields.value[1]), string(fields.value[2]), unhex<32>(fields.value[3])};
-        address = fields.value[4];
-    }
+    auto label = read(L"Name");
+    if (!label.empty()) name = label;
+    paused = read(L"Paused") == "1";
+    auto records = read(L"Peers");
+    devices = decodeDevices(records, records.empty() ? read(L"Peer") : string{});
     if (saved.empty()) {
-        check(!trusted, "本机身份丢失，已停止连接");
-        if (MessageBoxW(owner, L"创建此电脑的 ClipBridge 身份？\n\n身份由当前 Windows 用户保管。"
-                              L"首次连接需要在两台设备上分别确认，确认前不会读取剪贴板。",
-                        L"ClipBridge", MB_OKCANCEL | MB_ICONINFORMATION) != IDOK) return;
+        check(devices.empty(), "本机身份丢失，已停止连接");
+        if (!create) return false;
         GUID guid;
         wchar_t id[40];
         check(SUCCEEDED(CoCreateGuid(&guid)) && StringFromGUID2(guid, id, 40) == 39);
@@ -72,19 +67,41 @@ void Profile::load(HWND owner) {
               && decoded.blob.cbData == 32, "无法加载本机身份，已停止连接");
         self.load(decoded.blob.pbData);
     }
+    return true;
 }
 
-void Profile::remember(const Peer& peer, const string& target) {
-    check(!trusted || trusted->matches(peer), "设备身份发生变化，已拒绝连接。请先核对指纹并移除旧配对");
-    Message m;
-    m.add(1, peer.id); m.add(2, peer.name); m.add(3, hex(peer.key)); m.add(4, target);
-    write(L"Peer", m.data);
-    trusted = peer;
-    address = target;
+void Profile::save(Devices next) {
+    write(L"Peers", encodeDevices(next));
+    devices = std::move(next);
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, path, L"Peer");
 }
-void Profile::forget() {
-    check(RegDeleteKeyValueW(HKEY_CURRENT_USER, path, L"Peer") == ERROR_SUCCESS, "无法删除配对记录");
-    trusted.reset();
-    address.clear();
+void Profile::rename(const string& next) {
+    check(!next.empty() && next.size() <= 240, "请输入设备名称");
+    write(L"Name", next);
+    name = next;
+}
+void Profile::pause(bool next) {
+    write(L"Paused", next ? "1" : "0");
+    paused = next;
+}
+
+constexpr auto startup = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr auto entry = L"ClipBridge Native";
+bool Profile::atLogin() {
+    DWORD size = 0;
+    return RegGetValueW(HKEY_CURRENT_USER, startup, entry, RRF_RT_REG_SZ, nullptr, nullptr, &size) == ERROR_SUCCESS;
+}
+void Profile::atLogin(bool enabled) {
+    if (!enabled) {
+        auto result = RegDeleteKeyValueW(HKEY_CURRENT_USER, startup, entry);
+        check(result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND, "无法移除登录项");
+        return;
+    }
+    wchar_t exe[32768];
+    auto n = GetModuleFileNameW(nullptr, exe, 32768);
+    check(n && n < 32768);
+    auto command = L'"' + wstring(exe) + L'"';
+    check(RegSetKeyValueW(HKEY_CURRENT_USER, startup, entry, REG_SZ, command.c_str(),
+                           DWORD((command.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS, "无法保存登录项");
 }
 }

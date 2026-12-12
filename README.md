@@ -25,25 +25,39 @@ make mac-native-test     # 运行独立测试
 
 ## Windows 原生版
 
-[Windows](Windows) 是独立的 C++20 / Win32 托盘客户端，面向 Windows 10、11 x64。这个版本从 Windows 主动连接一台 Mac，连接建立后，文本和图片都能双向传输。Windows 不监听入站端口，暂未提供 Bonjour 自动发现、多设备列表、自动重连或登录启动。
+[Windows/ClipBridge.vcxproj](Windows/ClipBridge.vcxproj) 使用 C++20、C++/WinRT 和 WinUI 3。托盘、剪贴板通知、Windows Imaging Component、Winsock 和 DNS-SD 使用系统 API。界面资源在打开托盘面板时载入，收起后释放页面，连接和剪贴板监听继续运行。
 
-1. 在 Mac 上启动原生版 ClipBridge，完成本机身份设置，允许本地网络访问。两台设备都请先退出旧版客户端，避免重复同步。
-2. 在 Windows 上运行 `ClipBridge.exe`，首次启动时点击「确定」创建本机身份。输入 Mac 的局域网 IP 或主机名，点击「连接」。默认使用 TCP 34873，也可以输入 `主机名:端口` 或 `[IPv6]:端口`。
-3. 先在 Mac 上核对配对请求与 Windows 面板中的本机 ID 和 SHA-256 指纹。允许后，在 Windows 上对照 Mac「设置」里的本机身份，确认信任。首次同步可能读取并发送当前剪贴板，请在确认前检查两端的内容。
-4. 关闭 Windows 面板会保留托盘图标。左键重新打开，右键可暂停、恢复、断开、重新连接或退出。下次启动时点击「重新连接」。若要换一台 Mac，先断开并移除配对。已保存的设备身份与对方不符时会拒绝连接。
+### 构建与运行
 
-Windows 使用剪贴板变更通知，离线或暂停时不读取内容。支持 Unicode 文本、PNG 和系统位图，接收图片时写入 PNG 和 DIBV5。PNG 保留透明度，普通位图按不透明处理。跳过文件和标记为禁止监控、历史记录或云剪贴板的内容。图片按需请求，展开后的 RGBA 上限为 128 MiB。沿用 Mac 端的 3 秒冲突窗口，两端短时间内连续复制时优先保留本地内容。
+在 Windows x64 的 Visual Studio 2022 Developer PowerShell 中运行以下命令。需要 v143 C++ 桌面工具、Windows 11 SDK、NuGet CLI 和 MSBuild。脚本还原 Windows App SDK 1.8 相关包，校验 libsodium MSVC 压缩包后静态链接。应用使用非打包、框架依赖部署，目标电脑需安装 [Windows App Runtime 1.8 x64](https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads)。保留输出目录中的支持文件。
 
-本机身份由 Windows 当前用户的 DPAPI 保护。身份和已配对的设备记录位于 `HKEY_CURRENT_USER\Software\ClipBridge Native`，与 Rust 版独立。当前构建未签名。
-
-在 macOS 上安装 MinGW-w64 和 Xcode 后，在仓库根目录执行以下命令。首次构建会下载并校验 libsodium 1.0.22 源码，在 `target/native/deps` 下静态编译。
-
-```sh
-make win-native       # 生成 target/native/windows/ClipBridge.exe 和 target/native/ClipBridge-windows-x64.zip
-make win-native-test  # 在 Mac 上使用回环 TCP 测试 Swift 和 C++ 的协议互通
+```powershell
+.\script\build-windows.ps1
+.\target\native\winui\app\ClipBridge.exe
 ```
 
-互通测试使用临时身份和合成数据，不访问系统剪贴板。测试覆盖握手、消息认证、文本、图片请求和心跳。Windows 托盘、系统剪贴板、凭据持久化和 Winsock 仍需在 Windows 上验证。
+脚本生成 `target/native/winui/ClipBridge-winui-x64.zip`。原先通过 MinGW 生成的 `target/native/windows/ClipBridge.exe` 和 `target/native/ClipBridge-windows-x64.zip` 是旧的单设备 Win32 版本。
+
+### 配对和设备管理
+
+1. 退出旧版客户端。首次启动时，在托盘面板选择「创建本机身份并开始」。在受信任的局域网内允许应用发现设备并接收入站连接，默认 TCP 端口为 34873。
+2. 在任意一端打开「添加设备」，选择附近的设备，或输入主机名、IP、`host:port`、`[IPv6]:port`。设备发现使用 `_clipbridge._tcp.local`。发现失败时仍可手动连接。
+3. 分别核对两端设置中的设备 ID 和 SHA-256 指纹，再确认信任。公钥改变时会显示新旧指纹，只有显式确认才会替换。拒绝后本次运行期间忽略来自该地址的陌生设备。首次同步可能发送当前剪贴板。
+4. 托盘首页可全局暂停同步，逐台查看连接状态和最后一次收发剪贴板的相对时间。点击设备查看地址和身份、断开、重新连接、独立控制自动连接与剪贴板同步，或确认移除。手动断开会阻止自动连接及被动接入，直到手动连接或应用重启。只关闭自动连接仍允许已配对设备主动连入。
+5. 「设置」中可修改本机名称、查看本机身份和设置当前用户登录启动。启用登录启动前请把应用目录移至长期保留的位置。关闭面板保留进程，退出使用托盘菜单。
+
+Windows 通过剪贴板变更通知监听复制。支持 Unicode 文本、PNG 和系统位图，收到图片时写入 PNG 和 DIBV5。PNG 保留透明度，普通位图按不透明处理。跳过文件和标记为禁止监控、历史记录或云剪贴板的内容。图片按需请求，展开后的 RGBA 上限为 128 MiB。沿用 macOS 的 3 秒冲突窗口。多个连接共享同一版剪贴板的图像缓存，收到远端内容后不立即转发给其他设备。
+
+身份由 Windows 当前用户的 DPAPI 保护。配置位于 `HKEY_CURRENT_USER\Software\ClipBridge Native`，与 Rust 版独立。兼容旧原生版的单条配对记录，保存多设备列表后旧版客户端无法读取新列表。
+
+### 在 Mac 上验证
+
+```sh
+make win-native-test   # 使用临时身份测试配对记录、策略、双向握手、文本和图片
+make win-native-check  # MinGW-w64 交叉链接 Windows 后端和 XAML 资源
+```
+
+测试使用本机回环 TCP 和合成数据，不读写系统剪贴板。交叉链接检查不编译 `Windows/app.cpp`，产生的 DLL 仅用于验证链接。完整构建和托盘、局域网自动发现、多机同步、登录启动验证需要 Windows。
 
 ## Rust 版功能
 

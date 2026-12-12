@@ -1,0 +1,23 @@
+<Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      ColumnSpacing="8">
+    <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+    <Button x:Name="Open" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="12,10">
+        <Grid ColumnSpacing="12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <FontIcon x:Name="Icon" Glyph="&#xE7F4;" FontSize="20" Opacity="0.6"/>
+            <StackPanel Grid.Column="1" Spacing="2">
+                <TextBlock x:Name="Title" TextTrimming="CharacterEllipsis" FontWeight="SemiBold"/>
+                <TextBlock x:Name="Subtitle" TextTrimming="CharacterEllipsis" Style="{ThemeResource CaptionTextBlockStyle}"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+            </StackPanel>
+            <TextBlock x:Name="Trailing" Grid.Column="2" VerticalAlignment="Center"
+                       Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+            <FontIcon Grid.Column="3" Glyph="&#xE76C;" FontSize="12" Opacity="0.6"/>
+        </Grid>
+    </Button>
+    <Button x:Name="Connect" Grid.Column="1" Content="连接" VerticalAlignment="Center" Visibility="Collapsed"/>
+</Grid>

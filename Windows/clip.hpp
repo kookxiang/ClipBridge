@@ -1,6 +1,8 @@
 #pragma once
 #include "protocol.hpp"
 #include <chrono>
+#include <memory>
+#include <mutex>
 
 namespace cb {
 using Clock = std::chrono::steady_clock;
@@ -63,15 +65,39 @@ struct Clip {
     static bool newer(uint64_t age, uint64_t other) { return other > age && other - age > 3000; }
 };
 
+// All connected peers can hold the same immutable RGBA buffer. A weak
+// reference lets the last pause/disconnect release it immediately.
+class SnapshotCache {
+    std::mutex lock;
+    std::weak_ptr<const Clip> saved;
+    uint32_t revision = 0;
+public:
+    std::shared_ptr<const Clip> read(uint32_t current, auto& version, auto snapshot) {
+        std::lock_guard guard(lock);
+        if (current == revision) {
+            if (auto shared = saved.lock()) {
+                version = revision;
+                return shared;
+            }
+        }
+        auto data = snapshot();
+        if (!data) return {};
+        auto clip = std::make_shared<const Clip>(std::move(*data));
+        revision = version;
+        saved = clip;
+        return clip;
+    }
+};
+
 // Only one outstanding image request. A subsequent copy invalidates both
 // the request and any stale fetch for the previous clipboard.
 struct Sync {
-    std::optional<Clip> local;
+    std::shared_ptr<const Clip> local;
     string requested;
 
     void changed(std::optional<Clip> next) {
         requested.clear();
-        local = std::move(next);
+        local = next ? std::make_shared<const Clip>(std::move(*next)) : nullptr;
     }
     bool publish(const Fields& summary) const {
         return local && (summary.value[1].empty() ||
