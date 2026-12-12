@@ -1,0 +1,13 @@
+<StackPanel xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+            xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Spacing="14" Padding="20,18">
+    <TextBlock x:Name="Title" Style="{ThemeResource SubtitleTextBlockStyle}" TextWrapping="Wrap"/>
+    <TextBlock x:Name="Status" TextWrapping="Wrap"/>
+    <TextBlock x:Name="Fingerprint" FontFamily="Consolas" IsTextSelectionEnabled="True" TextWrapping="Wrap" FontSize="13"/>
+    <TextBlock Text="确认信任后可以双向同步文本和图片。拒绝后，本次运行期间将忽略此地址的陌生设备。" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+    <Grid ColumnSpacing="8">
+        <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
+        <Button x:Name="Reject" HorizontalAlignment="Stretch" Content="拒绝"/>
+        <Button x:Name="Approve" Grid.Column="1" HorizontalAlignment="Stretch" Style="{ThemeResource AccentButtonStyle}"/>
+    </Grid>
+    <TextBlock x:Name="ErrorNotice" Visibility="Collapsed" TextWrapping="Wrap" Foreground="{ThemeResource SystemFillColorCriticalBrush}"/>
+</StackPanel>

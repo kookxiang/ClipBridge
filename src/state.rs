@@ -1,11 +1,11 @@
 use std::{collections::HashMap, fs};
 
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 use ed25519_dalek::SigningKey;
 use rand::rngs::OsRng;
-use sha2::{Sha256, Digest};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::config::{identity_path, peers_path, trusted_peers_path};
 
@@ -61,41 +61,6 @@ impl AppState {
         }
         fs::write(path, serde_json::to_vec_pretty(&self.peers)?)?;
         Ok(())
-    }
-
-    pub fn save_trusted_peers(&self) -> Result<()> {
-        let path = trusted_peers_path()?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, serde_json::to_vec_pretty(&self.trusted_peers)?)?;
-        Ok(())
-    }
-
-    pub fn trust_peer(&mut self, node_id: &str, public_key: &str) -> Result<bool> {
-        let is_new = !self.trusted_peers.contains_key(node_id);
-        self.trusted_peers.insert(
-            node_id.to_string(),
-            TrustedPeerEntry {
-                node_id: node_id.to_string(),
-                public_key: public_key.to_string(),
-            },
-        );
-        self.save_trusted_peers()?;
-        Ok(is_new)
-    }
-
-    #[allow(dead_code)]
-    pub fn is_trusted(&self, node_id: &str) -> bool {
-        self.trusted_peers.contains_key(node_id)
-    }
-
-    pub fn verify_peer(&self, node_id: &str, public_key: &str) -> bool {
-        if let Some(entry) = self.trusted_peers.get(node_id) {
-            entry.public_key == public_key
-        } else {
-            false
-        }
     }
 }
 

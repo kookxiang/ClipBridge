@@ -1,9 +1,4 @@
-use std::{
-    env,
-    fs,
-    path::PathBuf,
-    process::Command,
-};
+use std::{env, path::PathBuf, process::Command};
 
 use anyhow::{anyhow, Context, Result};
 
@@ -14,7 +9,104 @@ const WINDOWS_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\R
 #[cfg(target_os = "windows")]
 const WINDOWS_RUN_NAME: &str = "ClipBridge";
 #[cfg(target_os = "macos")]
-use std::path::Path;
+use std::{fs, path::Path};
+
+/// Tray autostart only affects the next login; it must not start a second daemon now.
+#[cfg(feature = "tray")]
+pub fn tray_autostart_enabled() -> Result<bool> {
+    #[cfg(target_os = "macos")]
+    return Ok(tray_plist_path()?.exists());
+    #[cfg(target_os = "windows")]
+    return Ok(Command::new("reg")
+        .args(["query", WINDOWS_RUN_KEY, "/v", "ClipBridgeTray"])
+        .output()?
+        .status
+        .success());
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    Err(anyhow!(
+        "tray autostart is not implemented on this platform"
+    ))
+}
+
+#[cfg(feature = "tray")]
+pub fn set_tray_autostart(enabled: bool) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let path = tray_plist_path()?;
+        if enabled {
+            let exe = current_exe()?;
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, render_tray_plist(&exe))?;
+        } else if path.exists() {
+            let output = Command::new("/usr/bin/trash")
+                .arg(&path)
+                .output()
+                .context("failed to move tray startup entry to Trash")?;
+            if !output.status.success() {
+                return Err(anyhow!(
+                    "failed to move tray startup entry to Trash: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let output = if enabled {
+            let value = format!(r#""{}" tray"#, current_exe()?.display());
+            Command::new("reg")
+                .args([
+                    "add",
+                    WINDOWS_RUN_KEY,
+                    "/v",
+                    "ClipBridgeTray",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &value,
+                    "/f",
+                ])
+                .output()?
+        } else {
+            Command::new("reg")
+                .args(["delete", WINDOWS_RUN_KEY, "/v", "ClipBridgeTray", "/f"])
+                .output()?
+        };
+        if !output.status.success() {
+            return Err(anyhow!(
+                "failed to update tray startup entry: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    Err(anyhow!(
+        "tray autostart is not implemented on this platform"
+    ))
+}
+
+#[cfg(all(feature = "tray", target_os = "macos"))]
+fn tray_plist_path() -> Result<PathBuf> {
+    Ok(plist_path()?.with_file_name(format!("{LABEL}.tray.plist")))
+}
+
+#[cfg(all(feature = "tray", target_os = "macos"))]
+fn render_tray_plist(exe: &Path) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>{LABEL}.tray</string>
+<key>ProgramArguments</key><array><string>{exe}</string><string>tray</string></array>
+<key>RunAtLoad</key><true/>
+<key>KeepAlive</key><false/>
+</dict></plist>
+"#,
+        exe = xml_escape(&exe.display().to_string())
+    )
+}
 
 pub fn install() -> Result<()> {
     #[cfg(target_os = "macos")]
@@ -29,7 +121,9 @@ pub fn install() -> Result<()> {
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        Err(anyhow!("service install is not implemented on this platform"))
+        Err(anyhow!(
+            "service install is not implemented on this platform"
+        ))
     }
 }
 
@@ -46,7 +140,9 @@ pub fn uninstall() -> Result<()> {
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        Err(anyhow!("service uninstall is not implemented on this platform"))
+        Err(anyhow!(
+            "service uninstall is not implemented on this platform"
+        ))
     }
 }
 
@@ -63,7 +159,9 @@ pub fn status() -> Result<()> {
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        Err(anyhow!("service status is not implemented on this platform"))
+        Err(anyhow!(
+            "service status is not implemented on this platform"
+        ))
     }
 }
 

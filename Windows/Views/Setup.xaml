@@ -1,0 +1,9 @@
+<StackPanel xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+            xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Spacing="14" Padding="20,18">
+    <FontIcon Glyph="&#xE77F;" FontSize="36" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" Margin="0,12"/>
+    <TextBlock Text="ClipBridge" HorizontalAlignment="Center" Style="{ThemeResource TitleTextBlockStyle}"/>
+    <TextBlock TextWrapping="Wrap" Text="与局域网内已配对的设备同步文本和图片。本机身份由当前 Windows 用户保管。"/>
+    <Button x:Name="Start" HorizontalAlignment="Stretch" Style="{ThemeResource AccentButtonStyle}"/>
+    <Button x:Name="Quit" HorizontalAlignment="Center" Style="{ThemeResource SubtleButtonStyle}" Content="退出"/>
+    <TextBlock x:Name="ErrorNotice" Visibility="Collapsed" TextWrapping="Wrap" Foreground="{ThemeResource SystemFillColorCriticalBrush}"/>
+</StackPanel>
