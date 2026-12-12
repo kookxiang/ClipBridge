@@ -13,7 +13,10 @@ final class PopoverResizer: NSObject {
     private var target = CGSize.zero
     private var restoreAnimation = false
 
-    init(popover: NSPopover) {
+    private let didResize: (CGSize) -> Void
+
+    init(popover: NSPopover, didResize: @escaping (CGSize) -> Void) {
+        self.didResize = didResize
         self.popover = popover
     }
 
@@ -22,9 +25,11 @@ final class PopoverResizer: NSObject {
               size.width > 0, size.height > 0, size != target else { return }
         target = size
         from = popover.contentSize
+        didResize(from)
         guard from != target, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
             stop()
             popover.contentSize = size
+            didResize(size)
             return
         }
         start = CACurrentMediaTime()
@@ -41,6 +46,7 @@ final class PopoverResizer: NSObject {
         let t = max(0, (display.targetTimestamp - start) / Self.duration)
         if t >= 1 {
             popover.contentSize = target
+            didResize(target)
             stop()
             return
         }
@@ -49,6 +55,7 @@ final class PopoverResizer: NSObject {
             width: (from.width + (target.width - from.width) * progress).rounded(),
             height: (from.height + (target.height - from.height) * progress).rounded()
         )
+        didResize(popover.contentSize)
     }
 
     func stop() {

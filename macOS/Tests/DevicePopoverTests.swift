@@ -51,6 +51,9 @@ final class DevicePopoverTests: XCTestCase {
             for _ in 0..<20 {
                 try await Task.sleep(for: .milliseconds(16))
                 widths.insert(window.frame.width)
+                let viewport = try XCTUnwrap(panel.navigation.viewport)
+                XCTAssertEqual(viewport.width, popover.contentSize.width, accuracy: 1)
+                XCTAssertEqual(viewport.height, popover.contentSize.height, accuracy: 1)
                 XCTAssertEqual(window.frame.maxY, compact.maxY, accuracy: 2)
             }
             if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {

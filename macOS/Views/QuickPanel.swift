@@ -4,17 +4,20 @@ struct QuickPanel: View {
     // Each presentation has one navigation state shared by the hosted pages.
     @Observable final class Navigation {
         var selectedID: String?
+        var viewport: CGSize?
     }
 
     let bridge: Bridge
     let open: (Panel) -> Void
     let navigation = Navigation()
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var retainedDevice: Device?
 
     func present(in popover: NSPopover, from button: NSStatusBarButton) {
         // NSPopover anchors its first frame using the hosting view's initial
         // size. Resolve SwiftUI's ideal size before AppKit positions the arrow.
-        let resizer = PopoverResizer(popover: popover)
+        let resizer = PopoverResizer(popover: popover) { [navigation] size in
+            navigation.viewport = size
+        }
         let content = self
             .onGeometryChange(for: CGSize.self, of: { $0.size }) { resizer.resize(to: $0) }
             .onDisappear { resizer.stop() }
@@ -22,6 +25,7 @@ struct QuickPanel: View {
         // AppKit's automatic constraints would immediately snap to the final size.
         host.sizingOptions = []
         let size = host.sizeThatFits(in: NSSize(width: Self.width, height: .greatestFiniteMagnitude))
+        navigation.viewport = size
         host.view.setFrameSize(size)
         popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         popover.contentViewController = host
@@ -31,21 +35,28 @@ struct QuickPanel: View {
     }
 
     private static let width: CGFloat = 304
+    private static let detailWidth: CGFloat = 360
 
     var body: some View {
-        VStack(spacing: 0) {
-            if let id = navigation.selectedID, let device = bridge.device(id) {
+        let selected = navigation.selectedID.flatMap { bridge.device($0) }
+        let viewport = navigation.viewport
+        let sliding = (viewport?.width ?? Self.width) > Self.width
+        SlidingPages(showDetail: selected != nil, viewport: viewport) {
+            overview
+                .frame(width: Self.width)
+                .allowsHitTesting(selected == nil)
+                .accessibilityHidden(selected != nil)
+            if let device = selected ?? (sliding ? retainedDevice : nil) {
                 DeviceDetail(device: device, bridge: bridge) { navigation.selectedID = nil }
-                    .frame(width: 360)
-                    .transition(.opacity.combined(with: .offset(x: 16)))
-            } else {
-                overview
-                    .frame(width: Self.width)
-                    .transition(.opacity.combined(with: .offset(x: -16)))
+                    .frame(width: Self.detailWidth)
+                    .allowsHitTesting(selected != nil)
+                    .accessibilityHidden(selected == nil)
             }
         }
         .fixedSize()
-        .animation(reduceMotion ? nil : .easeInOut(duration: PopoverResizer.duration), value: navigation.selectedID)
+        .onChange(of: selected, initial: true) { _, current in
+            if let current { retainedDevice = current }
+        }
     }
 
     private var overview: some View {
@@ -120,6 +131,32 @@ struct QuickPanel: View {
             } else if bridge.starting {
                 ProgressView().controlSize(.small)
             }
+        }
+    }
+}
+
+// Report the destination size to AppKit immediately, while sliding both
+// pages along one shared boundary. They have different widths and heights.
+private struct SlidingPages: Layout {
+    let showDetail: Bool
+    let viewport: CGSize?
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        subviews[showDetail && subviews.count > 1 ? 1 : 0].sizeThatFits(.unspecified)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let home = subviews[0].sizeThatFits(.unspecified)
+        // Use the live popover width as the only animation clock. A reversal
+        // therefore continues from the exact position of the preceding frame.
+        let visible = viewport ?? bounds.size
+        let travel = subviews.count > 1 ? subviews[1].sizeThatFits(.unspecified).width - home.width : 0
+        let progress = travel > 0 ? min(1, max(0, (visible.width - home.width) / travel)) : 0
+        let top = CGPoint(x: bounds.midX - visible.width / 2 + home.width * (1 - progress),
+                          y: bounds.midY - visible.height / 2)
+        subviews[0].place(at: top, anchor: .topTrailing, proposal: .unspecified)
+        if subviews.count > 1 {
+            subviews[1].place(at: top, anchor: .topLeading, proposal: .unspecified)
         }
     }
 }
