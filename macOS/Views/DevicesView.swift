@@ -64,56 +64,6 @@ struct AddDeviceView: View {
     }
 }
 
-struct DeviceDetail: View {
-    let device: Device
-    let bridge: Bridge
-    let close: () -> Void
-    @State private var confirm = false
-
-    var body: some View {
-        let id = device.id
-        let online = bridge.connected.contains(id)
-        let busy = bridge.busy.contains(id)
-        Form {
-            Section {
-                HStack {
-                    Image(systemName: "desktopcomputer").font(.largeTitle).foregroundStyle(.tint)
-                    VStack(alignment: .leading) {
-                        Text(device.name).font(.headline).lineLimit(1)
-                        Text(busy ? "正在连接…" : (online ? "已连接" : "未连接")).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if online || busy {
-                        Button(busy ? "取消" : "断开") { bridge.disconnect(id) }
-                    }
-                    if !busy {
-                        Button(online ? "重新连接" : "连接") { bridge.reconnect(id) }.disabled(!bridge.ready)
-                    }
-                }
-                if let target = device.address { LabeledContent("上次连接地址", value: target.label) }
-            }
-            Section {
-                Toggle("自动连接", isOn: Binding(get: { device.automatic },
-                    set: { value in bridge.edit(id) { $0.automatic = value } }))
-                Toggle("与此设备同步剪贴板", isOn: Binding(get: { device.syncing },
-                    set: { value in bridge.edit(id) { $0.syncing = value } }))
-            } footer: { Text("断开后，直到你手动连接或重启应用，此设备都不会重新连接。") }
-            Section("设备身份") {
-                Text(id).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
-                FingerprintView(title: "公钥指纹 · SHA-256", value: fingerprint(device.identity))
-            }
-            Button("移除设备…", role: .destructive) { confirm = true }
-        }.formStyle(.grouped).frame(height: 460)
-        .alert("移除「\(device.name)」？", isPresented: $confirm) {
-            Button("取消", role: .cancel) {}
-            Button("移除", role: .destructive) {
-                bridge.remove(id)
-                if bridge.device(id) == nil { close() }
-            }
-        } message: { Text("连接将断开。下次连接时需要重新确认此设备的身份。") }
-    }
-}
-
 struct PairingView: View {
     let request: PairRequest
     let bridge: Bridge

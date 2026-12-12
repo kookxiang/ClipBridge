@@ -2,11 +2,10 @@ import SwiftUI
 import ServiceManagement
 
 enum Panel: Hashable {
-    case add, detail(String), pair, settings
+    case add, pair, settings
     var title: String {
         switch self {
         case .add: "添加设备"
-        case .detail: "设备详情"
         case .pair: "配对确认"
         case .settings: "ClipBridge 设置"
         }
@@ -23,10 +22,6 @@ struct PanelView: View {
             switch panel {
             case .add: AddDeviceView(bridge: bridge, close: close)
             case .settings: Preferences(bridge: bridge)
-            case .detail(let id):
-                if let device = bridge.device(id) {
-                    DeviceDetail(device: device, bridge: bridge, close: close)
-                }
             case .pair:
                 if let request = bridge.requests.first {
                     PairingView(request: request, bridge: bridge).id(request.id)

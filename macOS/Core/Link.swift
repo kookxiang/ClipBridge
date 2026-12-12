@@ -13,6 +13,7 @@ final class Link: Identifiable {
     var initialSummary: Message?
     var approved: ((Bool) -> Void)?
     var onFailure: (Error) -> Void = { _ in }
+    var onContentSent: () -> Void = {}
     private(set) var channel: Channel?
     private(set) var closed = false
     private var deadline: Task<Void, Never>?
@@ -127,6 +128,7 @@ final class Link: Identifiable {
                     timeout(30, "发送超时。")
                     try await write(channel.seal(type, next))
                     deadline?.cancel()
+                    if type == .content && !closed { onContentSent() }
                 }
             } catch { onFailure(error) }
         }

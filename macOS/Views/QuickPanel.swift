@@ -1,15 +1,29 @@
 import SwiftUI
 
 struct QuickPanel: View {
+    // Each presentation has one navigation state shared by the hosted pages.
+    @Observable final class Navigation {
+        var selectedID: String?
+    }
+
     let bridge: Bridge
     let open: (Panel) -> Void
+    let navigation = Navigation()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func present(in popover: NSPopover, from button: NSStatusBarButton) {
         // NSPopover anchors its first frame using the hosting view's initial
         // size. Resolve SwiftUI's ideal size before AppKit positions the arrow.
-        let host = NSHostingController(rootView: self)
+        let resizer = PopoverResizer(popover: popover)
+        let content = self
+            .onGeometryChange(for: CGSize.self, of: { $0.size }) { resizer.resize(to: $0) }
+            .onDisappear { resizer.stop() }
+        let host = NSHostingController(rootView: content)
+        // AppKit's automatic constraints would immediately snap to the final size.
+        host.sizingOptions = []
         let size = host.sizeThatFits(in: NSSize(width: Self.width, height: .greatestFiniteMagnitude))
         host.view.setFrameSize(size)
+        popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         popover.contentViewController = host
         popover.contentSize = size
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -19,6 +33,22 @@ struct QuickPanel: View {
     private static let width: CGFloat = 304
 
     var body: some View {
+        VStack(spacing: 0) {
+            if let id = navigation.selectedID, let device = bridge.device(id) {
+                DeviceDetail(device: device, bridge: bridge) { navigation.selectedID = nil }
+                    .frame(width: 360)
+                    .transition(.opacity.combined(with: .offset(x: 16)))
+            } else {
+                overview
+                    .frame(width: Self.width)
+                    .transition(.opacity.combined(with: .offset(x: -16)))
+            }
+        }
+        .fixedSize()
+        .animation(reduceMotion ? nil : .easeInOut(duration: PopoverResizer.duration), value: navigation.selectedID)
+    }
+
+    private var overview: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
             if let request = bridge.requests.first {
@@ -32,7 +62,7 @@ struct QuickPanel: View {
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
                     Divider()
-                    DeviceList(bridge: bridge, open: open)
+                    DeviceList(bridge: bridge) { navigation.selectedID = $0 }
                 }
                 Button { open(.add) } label: {
                     Label("添加设备…", systemImage: "plus")
@@ -70,7 +100,6 @@ struct QuickPanel: View {
             }
         }
         .padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 10)
-        .frame(width: Self.width).fixedSize(horizontal: false, vertical: true)
     }
 
     private var header: some View {
@@ -97,7 +126,7 @@ struct QuickPanel: View {
 
 private struct DeviceList: View {
     let bridge: Bridge
-    let open: (Panel) -> Void
+    let select: (String) -> Void
 
     var body: some View {
         ViewThatFits(in: .vertical) {
@@ -111,7 +140,7 @@ private struct DeviceList: View {
             ForEach(bridge.devices) { device in
                 let online = bridge.connected.contains(device.id)
                 HStack(spacing: 10) {
-                    Button { open(.detail(device.id)) } label: {
+                    Button { select(device.id) } label: {
                         HStack(spacing: 10) {
                             Image(systemName: "desktopcomputer").font(.title3).frame(width: 30)
                                 .foregroundStyle(online ? Color.accentColor : Color.secondary)
@@ -119,10 +148,11 @@ private struct DeviceList: View {
                                 Text(device.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
                                 Text(subtitle(device)).font(.callout).foregroundStyle(.secondary)
                             }
-                            Spacer(minLength: 0)
-                            if online {
-                                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            if let date = bridge.lastClipboardUpdate[device.id] {
+                                ClipboardUpdateTime(date: date)
                             }
+                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
                         }.contentShape(Rectangle())
                     }.buttonStyle(.plain).help("查看设备详情")
                     if bridge.busy.contains(device.id) {
@@ -139,7 +169,31 @@ private struct DeviceList: View {
         if bridge.busy.contains(device.id) { return "正在连接…" }
         guard bridge.connected.contains(device.id) else { return "未连接" }
         if !device.syncing || bridge.paused { return "已连接 · 同步已暂停" }
-        return bridge.activity[device.id].map { "已连接 · " + $0 } ?? "已连接"
+        return "已连接"
+    }
+}
+
+struct ClipboardUpdateTime: View {
+    let date: Date
+
+    static func label(elapsed: TimeInterval) -> String {
+        let minutes = Int(max(0, elapsed) / 60)
+        switch minutes {
+        case 0: return "刚刚"
+        case 1..<60: return "\(minutes) 分钟前"
+        case 60..<1440: return "\(minutes / 60) 小时前"
+        default: return "\(minutes / 1440) 天前"
+        }
+    }
+
+    var body: some View {
+        TimelineView(.periodic(from: date, by: 60)) { context in
+            let text = Self.label(elapsed: context.date.timeIntervalSince(date))
+            Text(text).accessibilityLabel("上次剪贴板更新，\(text)")
+        }
+        .font(.callout).monospacedDigit().foregroundStyle(.secondary)
+        .fixedSize()
+        .help("上次剪贴板更新：\(date.formatted())")
     }
 }
 

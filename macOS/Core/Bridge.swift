@@ -23,7 +23,7 @@ final class Bridge {
     private(set) var name: String
     private(set) var paused: Bool
     private(set) var manualTarget: String?
-    private(set) var activity = [String: String]()
+    private(set) var lastClipboardUpdate = [String: Date]()
     var error: String?
     var showPairing: () -> Void = {}
     var updateIcon: () -> Void = {}
@@ -54,6 +54,18 @@ final class Bridge {
         monitor.failed = { [weak self] message in self?.error = message }
         monitor.publish = { [weak self] clip in self?.broadcast(clip) }
     }
+
+#if DEBUG
+    // Assemble a live view model for UI tests without starting the listener or opening Keychain.
+    convenience init(previewing store: DeviceStore, board: ClipboardAccess, connected: Set<String>) {
+        let defaults = UserDefaults(suiteName: UUID().uuidString)!
+        defaults.register(defaults: ["nodeID": UUID().uuidString])
+        self.init(defaults: defaults, board: board, url: store.url)
+        self.store = store
+        self.connected = connected
+        ready = true
+    }
+#endif
 
     func start(create: Bool = false) {
         guard !starting, listener == nil, create || registered else { return }
@@ -177,6 +189,11 @@ final class Bridge {
 
     func device(_ id: String) -> Device? { devices.first { $0.id == id } }
 
+    func recordClipboardUpdate(for id: String, at date: Date = .now) {
+        guard device(id) != nil else { return }
+        lastClipboardUpdate[id] = date
+    }
+
     func edit(_ id: String, _ change: (inout Device) -> Void) {
         guard var record = device(id) else { return }
         change(&record)
@@ -191,7 +208,7 @@ final class Bridge {
         do {
             try store.update(id: id, device: nil)
             disconnect(id)
-            activity[id] = nil
+            lastClipboardUpdate[id] = nil
         } catch { self.error = error.localizedDescription }
     }
 
@@ -199,7 +216,6 @@ final class Bridge {
         policy.disconnect(id)
         retries.removeValue(forKey: id)?.cancel()
         for link in links.values.filter({ $0.peerID == id }) { finish(link) }
-        activity[id] = nil
     }
 
     func reconnect(_ id: String) {
@@ -272,7 +288,6 @@ final class Bridge {
             if !links.values.contains(where: { $0.peerID == id }) { busy.remove(id) }
             if established {
                 connected.remove(id)
-                activity[id] = nil
                 refreshMonitor()
                 if failure != nil, ready, let record = device(id), policy.shouldDial(record) {
                     retries[id] = Task { [weak self] in
@@ -365,6 +380,8 @@ extension Bridge {
             try await link.write(Frame.reply.packet(ack))
         }
         guard !link.closed else { return }
+        let peerID = peer.id
+        link.onContentSent = { [weak self] in self?.recordClipboardUpdate(for: peerID) }
         link.activate(channel)
         if link.isAddressEntry { manualTarget = nil }
         busy.remove(peer.id)
@@ -424,10 +441,8 @@ extension Bridge {
                 link.enqueue(.content, clip.message(includeData: true))
             }
         case .content:
-            guard monitor.accepts(message) else { return }
-            try await monitor.apply(message) { self.syncEnabled(link) }
-            if syncEnabled(link), let clip = monitor.clip, clip.hash == message[text: 1] {
-                activity[id] = clip.isImage ? "已接收图片" : "已接收文本"
+            if try await monitor.apply(message, allowed: { self.syncEnabled(link) }) {
+                recordClipboardUpdate(for: id)
             }
         default: throw BridgeError.malformed
         }

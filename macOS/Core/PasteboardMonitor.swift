@@ -122,18 +122,20 @@ final class PasteboardMonitor {
         active && readTask == nil && board.revision == revision && Clip.shouldReceive(message, local: clip)
     }
 
-    func apply(_ message: Message, allowed: () -> Bool) async throws {
-        guard accepts(message) else { return }
+    @discardableResult
+    func apply(_ message: Message, allowed: () -> Bool) async throws -> Bool {
+        guard accepts(message) else { return false }
         let version = generation
         let value = try await Clip.decode(message)
         let bytes = value.isImage ? try await value.png() : value.data
         // A local copy, pause or disconnect during image conversion always wins.
-        guard version == generation, allowed(), accepts(message) else { return }
+        guard version == generation, allowed(), accepts(message) else { return false }
         try board.write(bytes, image: value.isImage)
         revision = board.revision
         changedAt = value.timestamp
         generation += 1
         attempts = 3
         clip = value
+        return true
     }
 }

@@ -48,7 +48,7 @@ final class DeviceTests: XCTestCase {
 }
 
 @MainActor
-private final class TestBoard: ClipboardAccess {
+final class TestBoard: ClipboardAccess {
     var revision = 0
     var reads = 0
     var writes = 0
@@ -80,7 +80,8 @@ final class MonitorTests: XCTestCase {
         XCTAssertTrue(monitor.accepts(remote))
         board.revision += 1
         board.value = Data("local".utf8)
-        try await monitor.apply(remote) { true }
+        let applied = try await monitor.apply(remote) { true }
+        XCTAssertFalse(applied)
         XCTAssertEqual(board.writes, 0)
         monitor.tick()
         await monitor.waitForLocalSnapshot()
@@ -125,9 +126,13 @@ final class MonitorTests: XCTestCase {
         monitor.configure(enabled: true, connected: true)
         await monitor.waitForLocalSnapshot()
         let message = try Clip(Data("text".utf8)).message(includeData: true)
-        try await monitor.apply(message) { false }
+        let cancelled = try await monitor.apply(message) { false }
+        XCTAssertFalse(cancelled)
         XCTAssertEqual(board.writes, 0)
-        try await monitor.apply(message) { true }
+        let accepted = try await monitor.apply(message) { true }
+        XCTAssertTrue(accepted)
+        let repeated = try await monitor.apply(message) { true }
+        XCTAssertFalse(repeated)
         monitor.tick()
         XCTAssertEqual(board.writes, 1)
         XCTAssertEqual(board.reads, 1)
