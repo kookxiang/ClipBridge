@@ -133,6 +133,7 @@ final class Bridge {
     func rename(_ value: String) {
         name = value.displayName
         defaults.set(name, forKey: "deviceName")
+        updateIcon()
         advertise()
     }
 

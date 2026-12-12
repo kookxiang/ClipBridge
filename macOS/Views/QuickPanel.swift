@@ -1,16 +1,21 @@
 import SwiftUI
 
 struct QuickPanel: View {
+    enum Page: Equatable {
+        case device(Device)
+        case settings
+    }
+
     // Each presentation has one navigation state shared by the hosted pages.
     @Observable final class Navigation {
-        var selectedID: String?
+        var page: Page?
         var viewport: CGSize?
     }
 
     let bridge: Bridge
     let open: (Panel) -> Void
     let navigation = Navigation()
-    @State private var retainedDevice: Device?
+    @State private var retainedPage: Page?
 
     func present(in popover: NSPopover, from button: NSStatusBarButton) {
         // NSPopover anchors its first frame using the hosting view's initial
@@ -37,8 +42,15 @@ struct QuickPanel: View {
     private static let width: CGFloat = 304
     private static let detailWidth: CGFloat = 360
 
+    private var selectedPage: Page? {
+        if case .device(let device) = navigation.page {
+            return bridge.device(device.id).map(Page.device)
+        }
+        return navigation.page
+    }
+
     var body: some View {
-        let selected = navigation.selectedID.flatMap { bridge.device($0) }
+        let selected = selectedPage
         let viewport = navigation.viewport
         let sliding = (viewport?.width ?? Self.width) > Self.width
         SlidingPages(showDetail: selected != nil, viewport: viewport) {
@@ -46,8 +58,8 @@ struct QuickPanel: View {
                 .frame(width: Self.width)
                 .allowsHitTesting(selected == nil)
                 .accessibilityHidden(selected != nil)
-            if let device = selected ?? (sliding ? retainedDevice : nil) {
-                DeviceDetail(device: device, bridge: bridge) { navigation.selectedID = nil }
+            if let page = selected ?? (sliding ? retainedPage : nil) {
+                detail(page)
                     .frame(width: Self.detailWidth)
                     .allowsHitTesting(selected != nil)
                     .accessibilityHidden(selected == nil)
@@ -55,7 +67,17 @@ struct QuickPanel: View {
         }
         .fixedSize()
         .onChange(of: selected, initial: true) { _, current in
-            if let current { retainedDevice = current }
+            if let current { retainedPage = current }
+        }
+    }
+
+    @ViewBuilder
+    private func detail(_ page: Page) -> some View {
+        switch page {
+        case .device(let device):
+            DeviceDetail(device: device, bridge: bridge) { navigation.page = nil }
+        case .settings:
+            Preferences(bridge: bridge) { navigation.page = nil }
         }
     }
 
@@ -73,7 +95,7 @@ struct QuickPanel: View {
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
                     Divider()
-                    DeviceList(bridge: bridge) { navigation.selectedID = $0 }
+                    DeviceList(bridge: bridge) { navigation.page = .device($0) }
                 }
                 Button { open(.add) } label: {
                     Label("添加设备…", systemImage: "plus")
@@ -97,7 +119,7 @@ struct QuickPanel: View {
             VStack(spacing: 8) {
                 Divider()
                 HStack {
-                    Button { open(.settings) } label: { Label("设置…", systemImage: "gearshape") }
+                    Button { navigation.page = .settings } label: { Label("设置", systemImage: "gearshape") }
                         .keyboardShortcut(",")
                     Spacer()
                     Button { NSApp.terminate(nil) } label: { Label("退出", systemImage: "power") }
@@ -135,6 +157,36 @@ struct QuickPanel: View {
     }
 }
 
+struct PopoverPage<Header: View, Controls: View>: View {
+    let back: () -> Void
+    @ViewBuilder let header: () -> Header
+    @ViewBuilder let controls: () -> Controls
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Button(action: back) {
+                    Image(systemName: "chevron.backward").fontWeight(.semibold)
+                        .frame(width: 18, height: 22)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.circle)
+                .keyboardShortcut("[", modifiers: .command)
+                .accessibilityLabel("返回设备列表")
+                .help("返回设备列表")
+                header()
+            }
+
+            Divider()
+            ViewThatFits(in: .vertical) {
+                controls().fixedSize(horizontal: false, vertical: true)
+                ScrollView { controls() }
+            }.frame(maxHeight: 420)
+        }
+        .padding(16)
+    }
+}
+
 // Report the destination size to AppKit immediately, while sliding both
 // pages along one shared boundary. They have different widths and heights.
 private struct SlidingPages: Layout {
@@ -163,7 +215,7 @@ private struct SlidingPages: Layout {
 
 private struct DeviceList: View {
     let bridge: Bridge
-    let select: (String) -> Void
+    let select: (Device) -> Void
 
     var body: some View {
         ViewThatFits(in: .vertical) {
@@ -177,7 +229,7 @@ private struct DeviceList: View {
             ForEach(bridge.devices) { device in
                 let online = bridge.connected.contains(device.id)
                 HStack(spacing: 10) {
-                    Button { select(device.id) } label: {
+                    Button { select(device) } label: {
                         HStack(spacing: 10) {
                             Image(systemName: "desktopcomputer").font(.title3).frame(width: 30)
                                 .foregroundStyle(online ? Color.accentColor : Color.secondary)

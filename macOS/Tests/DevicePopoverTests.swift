@@ -13,7 +13,7 @@ final class DevicePopoverTests: XCTestCase {
     }
 
     @MainActor
-    func testDeviceDetailsExpandAndReturnInSamePopover() async throws {
+    func testDeviceDetailsAndSettingsReturnInSamePopover() async throws {
         _ = NSApplication.shared
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let popover = NSPopover()
@@ -44,9 +44,16 @@ final class DevicePopoverTests: XCTestCase {
         let window = try XCTUnwrap(content.window)
         let compact = window.frame
 
-        func navigate(to id: String?) async throws -> CGRect {
+        func shortcut(_ key: String, code: UInt16) throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: code))
+            XCTAssertTrue(window.performKeyEquivalent(with: event))
+        }
+
+        func navigate(_ action: () throws -> Void) async throws -> CGRect {
             let start = window.frame
-            panel.navigation.selectedID = id
+            try action()
             var widths = Set<CGFloat>()
             for _ in 0..<20 {
                 try await Task.sleep(for: .milliseconds(16))
@@ -67,16 +74,42 @@ final class DevicePopoverTests: XCTestCase {
             return window.frame
         }
 
-        let expanded = try await navigate(to: device.id)
+        let expanded = try await navigate { panel.navigation.page = .device(device) }
         XCTAssertGreaterThan(expanded.width, compact.width)
         XCTAssertGreaterThan(expanded.height, compact.height)
-        let returned = try await navigate(to: nil)
+        let returned = try await navigate { panel.navigation.page = nil }
         XCTAssertEqual(returned.width, compact.width, accuracy: 2)
         XCTAssertEqual(returned.height, compact.height, accuracy: 2)
 
-        panel.navigation.selectedID = device.id
+        let settings = try await navigate { try shortcut(",", code: 43) }
+        XCTAssertEqual(panel.navigation.page, .settings)
+        XCTAssertEqual(settings.width, expanded.width, accuracy: 2)
+
+        func textField(in view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField, field.isEditable { return field }
+            for child in view.subviews {
+                if let field = textField(in: child) { return field }
+            }
+            return nil
+        }
+        let field = try XCTUnwrap(textField(in: content))
+        field.selectText(nil)
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        editor.insertText("Office Mac", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+        try await Task.sleep(for: .milliseconds(80))
+        editor.insertNewline(nil)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(bridge.name, "Office Mac")
+        XCTAssertEqual(panel.navigation.page, .settings)
+
+        let home = try await navigate { try shortcut("[", code: 33) }
+        XCTAssertNil(panel.navigation.page)
+        XCTAssertEqual(home.width, compact.width, accuracy: 2)
+        XCTAssertEqual(home.height, compact.height, accuracy: 2)
+
+        panel.navigation.page = .device(device)
         try await Task.sleep(for: .milliseconds(70))
-        panel.navigation.selectedID = nil
+        panel.navigation.page = nil
         try await Task.sleep(for: .milliseconds(400))
         XCTAssertEqual(window.frame.width, compact.width, accuracy: 2)
         XCTAssertEqual(window.frame.height, compact.height, accuracy: 2)

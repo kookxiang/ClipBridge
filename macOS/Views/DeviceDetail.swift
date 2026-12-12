@@ -11,36 +11,20 @@ struct DeviceDetail: View {
     private var busy: Bool { bridge.busy.contains(device.id) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 10) {
-                Button(action: back) {
-                    Image(systemName: "chevron.backward").fontWeight(.semibold)
-                        .frame(width: 18, height: 22)
-                }
-                .buttonStyle(.bordered)
-                .buttonBorderShape(.circle)
-                .keyboardShortcut("[", modifiers: .command)
-                .accessibilityLabel("返回设备列表")
-                .help("返回设备列表")
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(device.name).font(.headline).lineLimit(1).truncationMode(.middle).help(device.name)
-                    Text(busy ? "正在连接…" : (online ? "已连接" : "未连接"))
-                        .font(.callout).foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 4)
-                if busy { ProgressView().controlSize(.small) }
-                Image(systemName: "desktopcomputer").font(.title2)
-                    .foregroundStyle(online ? Color.accentColor : Color.secondary)
-                    .accessibilityHidden(true)
+        PopoverPage(back: back) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(device.name).font(.headline).lineLimit(1).truncationMode(.middle).help(device.name)
+                Text(busy ? "正在连接…" : (online ? "已连接" : "未连接"))
+                    .font(.callout).foregroundStyle(.secondary)
             }
-
-            Divider()
-            ViewThatFits(in: .vertical) {
-                controls.fixedSize(horizontal: false, vertical: true)
-                ScrollView { controls }
-            }.frame(maxHeight: 420)
+            Spacer(minLength: 4)
+            if busy { ProgressView().controlSize(.small) }
+            Image(systemName: "desktopcomputer").font(.title2)
+                .foregroundStyle(online ? Color.accentColor : Color.secondary)
+                .accessibilityHidden(true)
+        } controls: {
+            controls
         }
-        .padding(16)
     }
 
     private var controls: some View {
