@@ -1,0 +1,10 @@
+#define APP_ICON 101
+#define PANEL 102
+#define STATUS 201
+#define ADDRESS 202
+#define ACTION 203
+#define PAUSE_SYNC 204
+#define FORGET 205
+#define IDENTITY 206
+#define REMOTE 207
+#define QUIT 208

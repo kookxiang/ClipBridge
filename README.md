@@ -23,9 +23,31 @@ make mac-native-test     # 运行独立测试
 
 有同步设备时每 500 ms 检查一次变化计数，离线时每 5 秒仅检查计数，暂停时停止计时。应用只驻留菜单栏，关闭设置不退出。原生版使用独立的登录项，建议把应用放到稳定位置后再启用。当前构建仅用于本机调试和试用，未经 Developer ID 签名或公证。
 
-下方命令和数据目录适用于原有 Rust 客户端。原生版未提供 Rust CLI 的本地管理接口。
+## Windows 原生版
+
+[Windows](Windows) 是独立的 C++20 / Win32 托盘客户端，面向 Windows 10、11 x64。这个版本从 Windows 主动连接一台 Mac，连接建立后，文本和图片都能双向传输。Windows 不监听入站端口，暂未提供 Bonjour 自动发现、多设备列表、自动重连或登录启动。
+
+1. 在 Mac 上启动原生版 ClipBridge，完成本机身份设置，允许本地网络访问。两台设备都请先退出旧版客户端，避免重复同步。
+2. 在 Windows 上运行 `ClipBridge.exe`，首次启动时点击「确定」创建本机身份。输入 Mac 的局域网 IP 或主机名，点击「连接」。默认使用 TCP 34873，也可以输入 `主机名:端口` 或 `[IPv6]:端口`。
+3. 先在 Mac 上核对配对请求与 Windows 面板中的本机 ID 和 SHA-256 指纹。允许后，在 Windows 上对照 Mac「设置」里的本机身份，确认信任。首次同步可能读取并发送当前剪贴板，请在确认前检查两端的内容。
+4. 关闭 Windows 面板会保留托盘图标。左键重新打开，右键可暂停、恢复、断开、重新连接或退出。下次启动时点击「重新连接」。若要换一台 Mac，先断开并移除配对。已保存的设备身份与对方不符时会拒绝连接。
+
+Windows 使用剪贴板变更通知，离线或暂停时不读取内容。支持 Unicode 文本、PNG 和系统位图，接收图片时写入 PNG 和 DIBV5。PNG 保留透明度，普通位图按不透明处理。跳过文件和标记为禁止监控、历史记录或云剪贴板的内容。图片按需请求，展开后的 RGBA 上限为 128 MiB。沿用 Mac 端的 3 秒冲突窗口，两端短时间内连续复制时优先保留本地内容。
+
+本机身份由 Windows 当前用户的 DPAPI 保护。身份和已配对的设备记录位于 `HKEY_CURRENT_USER\Software\ClipBridge Native`，与 Rust 版独立。当前构建未签名。
+
+在 macOS 上安装 MinGW-w64 和 Xcode 后，在仓库根目录执行以下命令。首次构建会下载并校验 libsodium 1.0.22 源码，在 `target/native/deps` 下静态编译。
+
+```sh
+make win-native       # 生成 target/native/windows/ClipBridge.exe 和 target/native/ClipBridge-windows-x64.zip
+make win-native-test  # 在 Mac 上使用回环 TCP 测试 Swift 和 C++ 的协议互通
+```
+
+互通测试使用临时身份和合成数据，不访问系统剪贴板。测试覆盖握手、消息认证、文本、图片请求和心跳。Windows 托盘、系统剪贴板、凭据持久化和 Winsock 仍需在 Windows 上验证。
 
 ## Rust 版功能
+
+以下命令和数据目录适用于原有 Rust 客户端。原生版未提供 Rust CLI 的本地管理接口。
 
 - 局域网设备自动发现
 - 文本剪贴板同步
