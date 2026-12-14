@@ -1,25 +1,19 @@
-WIN_TARGET ?= x86_64-pc-windows-gnu
-
 .DEFAULT_GOAL := help
-.PHONY: help win mac mac-native mac-native-test win-native win-native-test win-native-check
+.PHONY: help mac-native mac-native-test win-native win-native-test win-native-check
 
 help:
-	@printf '%s\n' 'make win-native       Build WinUI 3 on Windows' 'make win-native-test  Test C++ and Swift interoperability on macOS' 'make win-native-check Cross-link Windows core and resources on macOS'
-	@printf '%s\n' 'make mac-native       Build the native Swift macOS app' 'make mac-native-test  Run the native macOS tests'
-	@printf '%s\n' 'make win  Build the Windows tray Release executable' 'make mac  Build the macOS tray Release app bundle'
+	@printf '%s\n' \
+		'make mac-native       Build the macOS menu bar app' \
+		'make mac-native-test  Run the macOS tests' \
+		'make win-native       Build the WinUI 3 tray app on Windows' \
+		'make win-native-test  Test C++ and Swift interoperability on macOS' \
+		'make win-native-check Cross-link Windows core and resources on macOS'
 
 mac-native:
 	./script/build_and_run.sh --release
 
 mac-native-test:
 	xcodebuild -project macOS/ClipBridge.xcodeproj -scheme ClipBridge -destination "platform=macOS,arch=$$(uname -m)" test
-
-win:
-	cargo build --release --target $(WIN_TARGET) --features tray --locked
-	@printf 'Windows executable: target/%s/release/clipbridge.exe\n' '$(WIN_TARGET)'
-
-mac:
-	./scripts/package-macos.sh
 
 NATIVE = target/native
 WIN = $(NATIVE)/windows-check

@@ -34,7 +34,7 @@ enum Frame: UInt8 {
     }
 }
 
-// ClipBridge v1 (src/protocol.rs) has only singular varint and length-delimited
+// ClipBridge v1 has only singular varint and length-delimited
 // fields. Keep byte fields as slices so a large RGBA payload isn't copied here.
 struct Message {
     private var integers = [Int: UInt64]()

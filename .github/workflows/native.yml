@@ -150,7 +150,7 @@ jobs:
           for file in "${assets[@]}"; do test -s "$file"; done
           sha256sum "${assets[@]}" > SHA256SUMS.txt
           assets+=(SHA256SUMS.txt)
-          notes="Windows x64 requires [Windows App Runtime 1.8](https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads). Use ClipBridge.exe on Windows 11 or the compatibility ZIP on Windows 10. The notarized macOS 14+ ZIP supports Intel and Apple Silicon."
+          notes="Windows x64 requires [Windows App Runtime 1.8](https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads-archive#windows-app-sdk-18). Use ClipBridge.exe on Windows 11 or the compatibility ZIP on Windows 10. The notarized macOS 14+ ZIP supports Intel and Apple Silicon."
 
           if [[ "$GITHUB_REF" == refs/heads/master ]]; then
             # An older build may finish notarizing after a newer push.
